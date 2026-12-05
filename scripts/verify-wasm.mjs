@@ -105,13 +105,11 @@ function assertValidFrame(count, context) {
     assert(Number.isFinite(t.yTop) && Number.isFinite(t.yBottom), `[${context}] Non-finite Y at tile ${i}`);
     assert(Number.isFinite(t.xLeft) && Number.isFinite(t.width), `[${context}] Non-finite X/W at tile ${i}`);
     assert(t.width > 0, `[${context}] Width <= 0 at tile ${i}`);
-    if (t.morphT >= 1.0) {
-      const h = t.yBottom - t.yTop;
-      assert(
-        Math.abs(t.width - h) < 1.5,
-        `[${context}] Expected square tile (width=${t.width}, height=${h}) at tile ${i}`
-      );
-    }
+    const h = t.yBottom - t.yTop;
+    assert(
+      Math.abs(t.width - h) < 1.5,
+      `[${context}] Expected square tile (width=${t.width}, height=${h}) at tile ${i}`
+    );
     assert(t.label.length > 0, `[${context}] Empty label at tile ${i} (level=${t.levelId})`);
   }
   return { hud, tiles };

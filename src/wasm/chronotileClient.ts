@@ -75,12 +75,15 @@ interface ChronotileExports {
   get_landmark_count: () => number;
 }
 
+declare const __BUILD_ID__: string;
+
 let cachedModulePromise: Promise<WebAssembly.Module> | null = null;
 
 async function loadCompiledModule(): Promise<WebAssembly.Module> {
   if (!cachedModulePromise) {
     cachedModulePromise = (async () => {
-      const response = await fetch('/wasm/chronotile.wasm');
+      const buildId = typeof __BUILD_ID__ !== 'undefined' ? __BUILD_ID__ : 'dev';
+      const response = await fetch(`/wasm/chronotile.wasm?v=${buildId}`);
       if (!response.ok) {
         throw new Error(`Failed to fetch /wasm/chronotile.wasm (${response.status})`);
       }

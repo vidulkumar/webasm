@@ -86,11 +86,12 @@ export function ChronoPreviewCanvas() {
             continue;
           }
 
-          const gap = h > 14 ? 2 : 0.6;
-          const rx = t.xLeft + gap * 0.5;
-          const rw = Math.max(2, t.width - gap);
-          const ry = t.yTop + gap * 0.5;
-          const rh = Math.max(2, h - gap);
+          const gap = h > 24 ? 5 : h > 14 ? 2.5 : 0.6;
+          const side = Math.max(2, Math.min(t.width, h) - gap);
+          const rx = tileCx - side * 0.5;
+          const ry = cy - side * 0.5;
+          const rw = side;
+          const rh = side;
 
           const fillAlpha = t.isPrimary ? 0.16 : 0.07;
           ctx.fillStyle = `hsla(${t.hue}, ${t.sat}%, ${t.light}%, ${fillAlpha * t.opacity})`;

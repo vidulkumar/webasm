@@ -698,13 +698,13 @@ impl Engine {
         self.zoom_vel = 0.0;
         if self.cursor.mode == CursorMode::BigTime
             && self.cursor_x.mode == CursorMode::BigTime
-            && (self.log10_span - 5.4).abs() < 35.0
+            && (self.log10_span - 5.72).abs() < 35.0
         {
             self.fly_active = true;
             self.fly_progress = 0.0;
             self.fly_duration = 0.55;
             self.fly_start_span = self.log10_span;
-            self.fly_target_span = 5.4;
+            self.fly_target_span = 5.72;
             self.fly_start_big = self.cursor.big;
             self.fly_target_big = self.now_big;
             self.fly_start_x = self.cursor_x.big;
@@ -717,7 +717,7 @@ impl Engine {
             self.cursor.big = self.now_big;
             self.cursor_x.mode = CursorMode::BigTime;
             self.cursor_x.big = BigTime::zero();
-            self.log10_span = 5.4;
+            self.log10_span = 5.72;
             self.cursor.sync_for_span(self.log10_span);
             self.cursor_x.sync_for_span(self.log10_span);
         }
@@ -945,8 +945,8 @@ impl Engine {
         let mut solo_active = false;
         let mut solo_label = (0u32, 0u32);
 
-        // Find primary level (the level whose typical screen height is closest to ~0.35 * vh, i.e., ~3 tiles per screen)
-        let target_h_log10 = self.log10_span - 0.55;
+        // Find primary level (the level whose typical square size is ~1/6 of vh -> ~6x10 mosaic)
+        let target_h_log10 = self.log10_span - 0.78;
         let primary_level = find_closest_level(target_h_log10);
         self.hud.primary_level = primary_level;
 
@@ -1913,27 +1913,14 @@ impl Engine {
             *solo_label = lbl;
         }
 
-        // Dot diameter scales nicely from 2.4px to 5.6px while in dot phase;
-        // Full tile width equals height (h) -> exact square!
-        let dot_size = (h * 0.55).clamp(2.4, 5.6);
-        let draw_w = if morph_t < 1.0 {
-            dot_size + (h - dot_size) * morph_t
-        } else {
-            h
-        };
-        let x_left = cell_x_left + (h - draw_w) * 0.5;
+        // Full 1:1 square geometry on every emitted tile: width == height == h
+        let draw_w = h;
+        let x_left = cell_x_left;
 
-        // Corner radius transitions seamlessly from perfect circle (dot_size/2) to crisp square corner
-        let gap = if h > 16.0 { 3.0 } else { (h * 0.15).max(0.5) };
-        let eff_h = if morph_t < 0.05 {
-            dot_size
-        } else {
-            (h - gap).max(dot_size)
-        };
-        let pill_r = (draw_w.min(eff_h)) * 0.5;
-        let target_r = if h > vh * 0.9 { 16.0 } else { 11.0 };
+        let target_r: f64 = if h > vh * 0.9 { 16.0 } else { 10.0 };
         let border_radius = if morph_t < 1.0 {
-            pill_r + (target_r - pill_r) * morph_t
+            let dot_r = draw_w * 0.5;
+            dot_r + (target_r.min(dot_r) - dot_r) * morph_t
         } else {
             target_r.min(draw_w * 0.5)
         };

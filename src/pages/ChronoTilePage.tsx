@@ -33,7 +33,7 @@ const SLIDER_MIN = -64;
 const SLIDER_MAX = 64;
 
 const INITIAL_HUD: HudState = {
-  log10Span: 5.4,
+  log10Span: 5.72,
   nowScreenY: 0,
   nowScreenX: 0,
   primaryLevel: 5,
@@ -61,6 +61,7 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
   }
   const wheelModeRef = useRef<'scroll' | 'zoom'>('scroll');
   const holdZoomDirRef = useRef<-1 | 0 | 1>(0);
+  const soundEnabledRef = useRef(true);
 
   const [ready, setReady] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -90,6 +91,7 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
   }, [wheelMode]);
 
   useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
     soundRef.current?.setEnabled(soundEnabled);
   }, [soundEnabled]);
 
@@ -103,7 +105,7 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
     let cancelled = false;
     let rafId = 0;
 
-    ChronotileInstance.create(5.4)
+    ChronotileInstance.create(5.72)
       .then((inst) => {
         if (cancelled) return;
         clientRef.current = inst;
@@ -170,7 +172,9 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
               curHud,
               curLandmarks,
               hoveredTileIdRef.current,
-              pointerPosRef.current === null && keyboardFocusRef.current
+              pointerPosRef.current === null && keyboardFocusRef.current,
+              soundEnabledRef.current,
+              nowPerf
             );
           }
 
@@ -755,23 +759,25 @@ function drawCanvas(
   hud: HudState,
   landmarks: LandmarkItem[],
   hoveredId: string | null,
-  showCenterReticle: boolean
+  showCenterReticle: boolean,
+  soundEnabled: boolean,
+  nowPerf: number
 ) {
   ctx.save();
   ctx.scale(dpr, dpr);
 
-  // 1. Scale-reactive observatory gradient background
+  // 1. Deep obsidian studio backdrop
   const hueShift = ((hud.primaryLevel * 17) % 360 + 360) % 360;
   const bg = ctx.createRadialGradient(vw * 0.5, vh * 0.45, 20, vw * 0.5, vh * 0.5, Math.max(vw, vh) * 0.85);
-  bg.addColorStop(0, `hsla(${hueShift}, 45%, 10%, 1)`);
-  bg.addColorStop(0.55, '#070a14');
-  bg.addColorStop(1, '#04060c');
+  bg.addColorStop(0, `hsla(${hueShift}, 32%, 8%, 1)`);
+  bg.addColorStop(0.6, '#05070e');
+  bg.addColorStop(1, '#020308');
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, vw, vh);
 
   // 2. Subtle X=0 vertical meridian when visible
   if (Number.isFinite(hud.nowScreenX) && hud.nowScreenX >= -40 && hud.nowScreenX <= vw + 40) {
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.12)';
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.10)';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(hud.nowScreenX, 0);
@@ -788,19 +794,28 @@ function drawCanvas(
     }
   }
 
-  // 3. Render 2D square tiles back-to-front (macro containers -> primary squares -> blooming/dot children)
+  // 3. Render 2D square mosaic back-to-front, saving hovered square to pop on top
   let hoveredIdx = -1;
   for (let i = 0; i < tiles.length; i++) {
     const t = tiles[i];
     if (hoveredId !== null && hoveredId === t.idKey) {
       hoveredIdx = i;
-      continue; // Draw hovered square last so its luminous border & glow sit cleanly on top
+      continue;
     }
-    drawSingleSquareTile(ctx, vw, vh, t, i === deepestSoloIdx, false);
+    drawSingleSquareTile(ctx, vw, vh, t, i === deepestSoloIdx, false, soundEnabled, nowPerf);
   }
 
   if (hoveredIdx >= 0) {
-    drawSingleSquareTile(ctx, vw, vh, tiles[hoveredIdx], hoveredIdx === deepestSoloIdx, true);
+    drawSingleSquareTile(
+      ctx,
+      vw,
+      vh,
+      tiles[hoveredIdx],
+      hoveredIdx === deepestSoloIdx,
+      true,
+      soundEnabled,
+      nowPerf
+    );
   }
 
   // 4. Landmark hairline markers visible on screen
@@ -891,7 +906,9 @@ function drawSingleSquareTile(
   vh: number,
   t: TileRecord,
   isDeepestSolo: boolean,
-  isHovered: boolean
+  isHovered: boolean,
+  soundEnabled: boolean,
+  nowPerf: number
 ) {
   const h = t.yBottom - t.yTop;
   const cy = (t.yTop + t.yBottom) * 0.5;
@@ -903,13 +920,13 @@ function drawSingleSquareTile(
 
   // A) Dot phase (collapsed sub-square nested inside its parent square)
   if (t.morphT < 0.14) {
-    const r = Math.max(1.6, Math.min(3.4, h * 0.42)) * (isHovered ? 1.5 : 1.0);
-    const alpha = Math.min(1, t.opacity * 0.95);
+    const r = Math.max(1.5, Math.min(3.0, h * 0.38)) * (isHovered ? 1.5 : 1.0);
+    const alpha = Math.min(1, t.opacity * 0.85);
     ctx.fillStyle = isHovered
       ? `rgba(125, 211, 252, ${alpha * 0.45})`
-      : `hsla(${t.hue}, ${t.sat}%, ${t.light + 10}%, ${alpha * 0.22})`;
+      : `hsla(${t.hue}, ${t.sat}%, ${t.light + 10}%, ${alpha * 0.18})`;
     ctx.beginPath();
-    ctx.arc(tileCx, cy, r * 2.3, 0, Math.PI * 2);
+    ctx.arc(tileCx, cy, r * 2.2, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = isHovered
       ? `rgba(224, 242, 254, ${alpha})`
@@ -920,14 +937,20 @@ function drawSingleSquareTile(
     return;
   }
 
-  // B) Blooming or full square tile (uniform gutter on all 4 sides preserves 1:1 square aspect)
-  const gap = h > 16 ? 3.5 : Math.max(0.75, h * 0.15);
+  // B) Exact 1:1 square geometry with crisp mosaic gutters
+  const gap = h > 44 ? 8 : h > 16 ? 4 : Math.max(0.75, h * 0.15);
+  const rawSide = Math.max(2.5, Math.min(t.width, h) - gap);
   const maxDim = Math.max(vw, vh);
-  let rx = t.xLeft + gap * 0.5;
-  let rw = Math.max(2.5, t.width - gap);
-  let ry = t.yTop + gap * 0.5;
-  let rh = Math.max(2.5, h - gap);
-  if (h > maxDim * 4) {
+
+  // Pop hovered square forward slightly (1.1x) like the spotlighted card in the mosaic
+  const popScale = isHovered && rawSide < maxDim * 0.78 ? 1.1 : 1.0;
+  const side = rawSide * popScale;
+
+  let rx = tileCx - side * 0.5;
+  let ry = cy - side * 0.5;
+  let rw = side;
+  let rh = side;
+  if (side > maxDim * 4) {
     const x1 = Math.max(-40, rx);
     const x2 = Math.min(vw + 40, rx + rw);
     const y1 = Math.max(-40, ry);
@@ -937,99 +960,133 @@ function drawSingleSquareTile(
     ry = y1;
     rh = Math.max(2.5, y2 - y1);
   }
-  const radius = Math.min(t.borderRadius, rh * 0.5, rw * 0.5);
+  const radius = Math.min(isHovered ? 12 : t.borderRadius, rh * 0.5, rw * 0.5);
 
-  const fillBase = t.isSolo ? 0.08 : t.isPrimary ? 0.14 : 0.075;
-  const fillAlpha = (fillBase + (isHovered ? 0.22 : 0) + (t.containsNow ? 0.05 : 0)) * t.opacity;
-
-  const grad = ctx.createLinearGradient(rx, ry, rx + rw, ry + rh);
-  if (isHovered) {
-    grad.addColorStop(0, `hsla(${t.hue}, ${Math.min(95, t.sat + 12)}%, ${Math.min(82, t.light + 16)}%, ${Math.min(0.65, fillAlpha * 1.25)})`);
-    grad.addColorStop(1, `hsla(${t.hue}, ${t.sat}%, ${t.light}%, ${Math.min(0.45, fillAlpha * 0.85)})`);
-  } else {
-    grad.addColorStop(0, `hsla(${t.hue}, ${t.sat}%, ${t.light + 6}%, ${fillAlpha * 1.15})`);
-    grad.addColorStop(1, `hsla(${t.hue}, ${t.sat}%, ${t.light - 8}%, ${fillAlpha * 0.65})`);
-  }
+  const isMacroFrame = !t.isPrimary && t.morphT > 1.0 && !t.isSolo;
 
   ctx.save();
-  ctx.fillStyle = grad;
   ctx.beginPath();
   ctx.roundRect(rx, ry, rw, rh, radius);
-  ctx.fill();
 
-  const strokeAlpha =
-    (isHovered ? 0.98 : t.containsNow ? 0.85 : t.isPrimary ? 0.58 : 0.26) * t.opacity;
   if (isHovered) {
-    ctx.shadowColor = 'rgba(56, 189, 248, 0.85)';
-    ctx.shadowBlur = 18;
-    ctx.strokeStyle = `rgba(224, 242, 254, ${strokeAlpha})`;
-    ctx.lineWidth = 2.4;
+    // Deep luminous midnight card fill + neon cyan-to-gold gradient border
+    const popGrad = ctx.createLinearGradient(rx, ry, rx + rw, ry + rh);
+    popGrad.addColorStop(0, 'rgba(19, 30, 58, 0.96)');
+    popGrad.addColorStop(1, 'rgba(7, 11, 24, 0.98)');
+    ctx.fillStyle = popGrad;
+    ctx.fill();
+
+    const rimGrad = ctx.createLinearGradient(rx, ry, rx + rw, ry + rh);
+    rimGrad.addColorStop(0, '#22d3ee');
+    rimGrad.addColorStop(0.5, '#38bdf8');
+    rimGrad.addColorStop(1, '#fbbf24');
+
+    ctx.shadowColor = 'rgba(34, 211, 238, 0.72)';
+    ctx.shadowBlur = 24;
+    ctx.strokeStyle = rimGrad;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+  } else if (isMacroFrame) {
+    // Subtle outer container frame so the primary 1:1 square wall stays clean
+    ctx.strokeStyle = `hsla(${t.hue}, ${t.sat}%, ${t.light + 10}%, ${0.14 * t.opacity})`;
+    ctx.lineWidth = 1;
+    ctx.stroke();
   } else {
+    // Clean dark-glass square card with subtle per-square tonal variation (no images)
+    const baseFill = t.isSolo ? 0.25 : t.isPrimary ? 0.88 : 0.45;
+    const cardGrad = ctx.createLinearGradient(rx, ry, rx + rw, ry + rh);
+    cardGrad.addColorStop(
+      0,
+      `hsla(${t.hue}, ${Math.min(45, t.sat * 0.5)}%, 14%, ${baseFill * t.opacity})`
+    );
+    cardGrad.addColorStop(
+      1,
+      `hsla(${t.hue}, ${Math.min(35, t.sat * 0.4)}%, 8%, ${baseFill * t.opacity})`
+    );
+    ctx.fillStyle = cardGrad;
+    ctx.fill();
+
+    const strokeAlpha = (t.containsNow ? 0.85 : t.isPrimary ? 0.32 : 0.16) * t.opacity;
     ctx.strokeStyle = t.containsNow
       ? `rgba(52, 211, 153, ${strokeAlpha})`
-      : `hsla(${t.hue}, ${t.sat}%, ${t.light + 16}%, ${strokeAlpha})`;
-    ctx.lineWidth = t.containsNow ? 1.5 : t.isPrimary ? 1.15 : 0.85;
-  }
-  ctx.stroke();
-  ctx.shadowBlur = 0;
-
-  // Crisp corner bracket accent on highlighted square
-  if (isHovered && rw > 28 && rh > 28) {
-    const tick = Math.min(10, rw * 0.16);
-    const pad = 4;
-    ctx.strokeStyle = 'rgba(125, 211, 252, 0.95)';
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    // Top-left
-    ctx.moveTo(rx + pad, ry + pad + tick);
-    ctx.lineTo(rx + pad, ry + pad);
-    ctx.lineTo(rx + pad + tick, ry + pad);
-    // Top-right
-    ctx.moveTo(rx + rw - pad - tick, ry + pad);
-    ctx.lineTo(rx + rw - pad, ry + pad);
-    ctx.lineTo(rx + rw - pad, ry + pad + tick);
-    // Bottom-right
-    ctx.moveTo(rx + rw - pad, ry + rh - pad - tick);
-    ctx.lineTo(rx + rw - pad, ry + rh - pad);
-    ctx.lineTo(rx + rw - pad - tick, ry + rh - pad);
-    // Bottom-left
-    ctx.moveTo(rx + pad + tick, ry + rh - pad);
-    ctx.lineTo(rx + pad, ry + rh - pad);
-    ctx.lineTo(rx + pad, ry + rh - pad - tick);
+      : `hsla(${t.hue}, ${t.sat * 0.7}%, ${t.light + 12}%, ${strokeAlpha})`;
+    ctx.lineWidth = t.containsNow ? 1.6 : 1;
     ctx.stroke();
   }
 
   // Label rendering clipped cleanly inside the square
-  if (t.labelAlpha > 0.05 && rw > 46 && rh > 28) {
+  if (t.labelAlpha > 0.05 && rw > 48 && rh > 32 && !isMacroFrame) {
+    ctx.save();
     ctx.beginPath();
     ctx.roundRect(rx, ry, rw, rh, radius);
     ctx.clip();
 
-    const fontSize = t.isSolo ? 13 : rw < 96 ? 10 : t.isPrimary ? 12.5 : 11;
-    let labelY = ry + 9;
+    const fontSize = t.isSolo ? 13 : rw < 96 ? 10 : t.isPrimary ? 12 : 10.5;
+    let labelY = isHovered && rw >= 64 ? ry + 20 : ry + 10;
     if (isDeepestSolo && ry < 104) {
       labelY = Math.min(ry + rh - 26, 108);
     }
     if (labelY >= -16 && labelY <= vh + 16) {
       ctx.fillStyle = isHovered
-        ? `rgba(255, 255, 255, ${Math.min(1, t.labelAlpha * 1.05)})`
+        ? 'rgba(248, 250, 252, 0.98)'
         : t.containsNow
           ? `rgba(167, 243, 208, ${t.labelAlpha})`
-          : `rgba(241, 245, 249, ${t.labelAlpha * 0.95})`;
+          : `rgba(226, 232, 240, ${t.labelAlpha * 0.88})`;
       ctx.font = `${t.isPrimary || t.isSolo || isHovered ? 600 : 500} ${fontSize}px "Space Grotesk", sans-serif`;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
       ctx.fillText(t.label, rx + 10, labelY);
 
-      if (t.sub && rh > 44 && rw > 72) {
+      if (t.sub && rh > 48 && rw > 72) {
         ctx.fillStyle = isHovered
-          ? `rgba(186, 230, 253, ${t.labelAlpha * 0.92})`
-          : `rgba(148, 163, 184, ${t.labelAlpha * 0.78})`;
+          ? 'rgba(186, 230, 253, 0.92)'
+          : `rgba(148, 163, 184, ${t.labelAlpha * 0.7})`;
         ctx.font = '500 10px "JetBrains Mono", monospace';
         ctx.textAlign = 'left';
         ctx.fillText(t.sub, rx + 10, labelY + fontSize + 4);
       }
     }
+    ctx.restore();
   }
+
+  // Circular sound-wave badge centered on top edge of the highlighted square
+  if (isHovered && rw >= 56 && rh >= 56) {
+    const badgeR = 15;
+    const bx = rx + rw * 0.5;
+    const by = ry;
+
+    ctx.save();
+    ctx.fillStyle = '#090e1d';
+    ctx.shadowColor = 'rgba(34, 211, 238, 0.6)';
+    ctx.shadowBlur = 12;
+    ctx.beginPath();
+    ctx.arc(bx, by, badgeR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    const badgeRim = ctx.createLinearGradient(bx - badgeR, by, bx + badgeR, by);
+    badgeRim.addColorStop(0, '#22d3ee');
+    badgeRim.addColorStop(1, '#fbbf24');
+    ctx.strokeStyle = badgeRim;
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+
+    // 5 vertical equalizer / sound-wave bars inside badge
+    const barHeights = [4, 9, 13, 8, 5];
+    const barColors = ['#22d3ee', '#38bdf8', '#e0f2fe', '#fcd34d', '#fbbf24'];
+    const phase = soundEnabled ? nowPerf * 0.012 : 0;
+    for (let b = 0; b < 5; b++) {
+      const pulse = soundEnabled ? 0.72 + 0.28 * Math.sin(phase + b * 1.1) : 0.45;
+      const bh = barHeights[b] * pulse;
+      const barX = bx + (b - 2) * 3.6 - 0.9;
+      ctx.fillStyle = soundEnabled ? barColors[b] : 'rgba(148, 163, 184, 0.6)';
+      ctx.beginPath();
+      ctx.roundRect(barX, by - bh * 0.5, 1.8, bh, 1);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
   ctx.restore();
 }

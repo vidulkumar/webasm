@@ -1,0 +1,51 @@
+name: Build, Verify & Deploy to Cloudflare Workers
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-verify-deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      deployments: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build Rust WASM, TypeScript, Vite & Verify WASM Suite
+        run: npm run verify
+
+      - name: Dry-run Cloudflare Worker package
+        run: npx wrangler deploy --dry-run
+
+      - name: Deploy to Cloudflare Workers (vidul.orosant.com)
+        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy
+
+      - name: Notice if CLOUDFLARE_API_TOKEN secret is not configured
+        if: ${{ secrets.CLOUDFLARE_API_TOKEN == '' }}
+        run: |
+          echo "Build, WASM verification, and wrangler --dry-run succeeded!"
+          echo "Add CLOUDFLARE_API_TOKEN to repository secrets to enable automatic deploys on push."

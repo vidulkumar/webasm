@@ -1,0 +1,7 @@
+node_modules/
+dist/
+target/
+.wrangler/
+public/wasm/*.wasm
+*.tsbuildinfo
+.env*

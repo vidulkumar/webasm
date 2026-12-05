@@ -22,6 +22,7 @@ export interface TileRecord {
 export interface HudState {
   log10Span: number;
   nowScreenY: number;
+  nowScreenX: number;
   primaryLevel: number;
   tileCount: number;
   dotCount: number;
@@ -53,8 +54,11 @@ interface ChronotileExports {
   init: (nowMs: number, initialLog10Span: number) => void;
   tick: (dtSec: number, nowMs: number, vw: number, vh: number) => number;
   pan_pixels: (dyPixels: number) => void;
+  pan_pixels_2d: (dxPixels: number, dyPixels: number) => void;
   set_fling: (vyPxPerSec: number) => void;
+  set_fling_2d: (vxPxPerSec: number, vyPxPerSec: number) => void;
   zoom_at: (deltaLog10: number, anchorY: number) => void;
+  zoom_at_2d: (deltaLog10: number, anchorX: number, anchorY: number) => void;
   set_log10_span: (newLog10Span: number) => void;
   zoom_to_tile: (tileIndex: number) => void;
   zoom_to_level: (levelId: number) => void;
@@ -124,12 +128,24 @@ export class ChronotileInstance {
     this.api.pan_pixels(dy);
   }
 
+  panPixels2d(dx: number, dy: number): void {
+    this.api.pan_pixels_2d(dx, dy);
+  }
+
   setFling(vy: number): void {
     this.api.set_fling(vy);
   }
 
+  setFling2d(vx: number, vy: number): void {
+    this.api.set_fling_2d(vx, vy);
+  }
+
   zoomAt(deltaLog10: number, anchorY: number): void {
     this.api.zoom_at(deltaLog10, anchorY);
+  }
+
+  zoomAt2d(deltaLog10: number, anchorX: number, anchorY: number): void {
+    this.api.zoom_at_2d(deltaLog10, anchorX, anchorY);
   }
 
   setLog10Span(span: number): void {
@@ -165,10 +181,11 @@ export class ChronotileInstance {
 
   readHud(): HudState {
     const ptr = this.api.get_hud_ptr();
-    const dv = new DataView(this.api.memory.buffer, ptr, 64);
+    const dv = new DataView(this.api.memory.buffer, ptr, 72);
     return {
       log10Span: dv.getFloat64(0, true),
       nowScreenY: dv.getFloat32(8, true),
+      nowScreenX: dv.getFloat32(64, true),
       primaryLevel: dv.getInt32(12, true),
       tileCount: dv.getUint32(16, true),
       dotCount: dv.getUint32(20, true),

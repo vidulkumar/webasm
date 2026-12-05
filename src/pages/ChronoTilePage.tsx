@@ -12,8 +12,11 @@ import {
   Plus,
   Rewind,
   Sparkles,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
+import { TileSoundEngine } from '../audio/tileSound';
 import {
   BreadcrumbItem,
   ChronotileInstance,
@@ -32,6 +35,7 @@ const SLIDER_MAX = 64;
 const INITIAL_HUD: HudState = {
   log10Span: 5.4,
   nowScreenY: 0,
+  nowScreenX: 0,
   primaryLevel: 5,
   tileCount: 0,
   dotCount: 0,
@@ -49,6 +53,12 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
   const clientRef = useRef<ChronotileInstance | null>(null);
   const tilesRef = useRef<TileRecord[]>([]);
   const hoveredTileIdRef = useRef<string | null>(null);
+  const pointerPosRef = useRef<{ x: number; y: number } | null>(null);
+  const keyboardFocusRef = useRef(false);
+  const soundRef = useRef<TileSoundEngine | null>(null);
+  if (!soundRef.current) {
+    soundRef.current = new TileSoundEngine();
+  }
   const wheelModeRef = useRef<'scroll' | 'zoom'>('scroll');
   const holdZoomDirRef = useRef<-1 | 0 | 1>(0);
 
@@ -59,11 +69,35 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
   const [landmarks, setLandmarks] = useState<LandmarkItem[]>([]);
   const [wasmMicros, setWasmMicros] = useState(0);
   const [wheelMode, setWheelMode] = useState<'scroll' | 'zoom'>('scroll');
+  const [soundEnabled, setSoundEnabled] = useState(true);
   const [showHint, setShowHint] = useState(true);
+
+  const syncHoverAndSound = useCallback((tiles: TileRecord[], x: number, y: number) => {
+    const idx = pickTileIndexAt(tiles, x, y);
+    if (idx < 0) {
+      hoveredTileIdRef.current = null;
+      return;
+    }
+    const tile = tiles[idx];
+    if (tile.idKey !== hoveredTileIdRef.current) {
+      hoveredTileIdRef.current = tile.idKey;
+      soundRef.current?.playTileSwitch(tile.idKey, tile.levelId);
+    }
+  }, []);
 
   useEffect(() => {
     wheelModeRef.current = wheelMode;
   }, [wheelMode]);
+
+  useEffect(() => {
+    soundRef.current?.setEnabled(soundEnabled);
+  }, [soundEnabled]);
+
+  useEffect(() => {
+    return () => {
+      soundRef.current?.dispose();
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -111,6 +145,12 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
 
           tilesRef.current = tiles;
 
+          // Keep hover highlight + switch sound reactive even as tiles glide under the pointer or center reticle
+          const activePos = pointerPosRef.current ?? (keyboardFocusRef.current ? { x: vw * 0.5, y: vh * 0.5 } : null);
+          if (activePos) {
+            syncHoverAndSound(tiles, activePos.x, activePos.y);
+          }
+
           if (nowPerf - lastUiSync > 55) {
             lastUiSync = nowPerf;
             setHud(curHud);
@@ -129,7 +169,8 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
               tiles,
               curHud,
               curLandmarks,
-              hoveredTileIdRef.current
+              hoveredTileIdRef.current,
+              pointerPosRef.current === null && keyboardFocusRef.current
             );
           }
 
@@ -150,35 +191,49 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
     };
   }, []);
 
-  // Pointer + Pinch + Wheel interactions directly on canvas
+  // Pointer + Pinch + Wheel interactions directly on canvas (infinite 2D all-direction)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
     const pointers = new Map<number, { x: number; y: number }>();
     let dragActive = false;
+    let lastX = 0;
     let lastY = 0;
     let lastMoveTime = 0;
+    let velX = 0;
     let velY = 0;
     let lastPinchDist = 0;
+    let lastPinchMidX = 0;
     let lastPinchMidY = 0;
 
     const onPointerDown = (e: PointerEvent) => {
       const client = clientRef.current;
       if (!client) return;
+      soundRef.current?.unlock();
       canvas.setPointerCapture(e.pointerId);
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      client.setFling(0);
+      client.setFling2d(0, 0);
+      velX = 0;
       velY = 0;
+
+      const rect = canvas.getBoundingClientRect();
+      const localX = e.clientX - rect.left;
+      const localY = e.clientY - rect.top;
+      pointerPosRef.current = { x: localX, y: localY };
+      keyboardFocusRef.current = false;
+      syncHoverAndSound(tilesRef.current, localX, localY);
 
       if (pointers.size === 1) {
         dragActive = true;
+        lastX = e.clientX;
         lastY = e.clientY;
         lastMoveTime = performance.now();
       } else if (pointers.size === 2) {
         dragActive = false;
         const pts = Array.from(pointers.values());
         lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        lastPinchMidX = (pts[0].x + pts[1].x) * 0.5;
         lastPinchMidY = (pts[0].y + pts[1].y) * 0.5;
       }
     };
@@ -187,12 +242,14 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
       const client = clientRef.current;
       if (!client) return;
 
+      const rect = canvas.getBoundingClientRect();
+      const localX = e.clientX - rect.left;
+      const localY = e.clientY - rect.top;
+      pointerPosRef.current = { x: localX, y: localY };
+      keyboardFocusRef.current = false;
+
       if (!pointers.has(e.pointerId)) {
-        // Update hover highlight
-        const rect = canvas.getBoundingClientRect();
-        const x = e.clientX - rect.left;
-        const y = e.clientY - rect.top;
-        hoveredTileIdRef.current = pickTileIdAt(tilesRef.current, x, y);
+        syncHoverAndSound(tilesRef.current, localX, localY);
         return;
       }
 
@@ -201,31 +258,38 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
       if (pointers.size === 2) {
         const pts = Array.from(pointers.values());
         const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        const midX = (pts[0].x + pts[1].x) * 0.5;
         const midY = (pts[0].y + pts[1].y) * 0.5;
-        const rect = canvas.getBoundingClientRect();
+        const localMidX = midX - rect.left;
         const localMidY = midY - rect.top;
 
         if (lastPinchDist > 8 && dist > 8) {
           const dLog = Math.log10(lastPinchDist / dist) * 1.45;
-          client.zoomAt(dLog, localMidY);
+          client.zoomAt2d(dLog, localMidX, localMidY);
         }
+        const panDx = midX - lastPinchMidX;
         const panDy = midY - lastPinchMidY;
-        if (Math.abs(panDy) > 0.1) {
-          client.panPixels(panDy);
+        if (Math.abs(panDx) > 0.1 || Math.abs(panDy) > 0.1) {
+          client.panPixels2d(panDx, panDy);
         }
         lastPinchDist = dist;
+        lastPinchMidX = midX;
         lastPinchMidY = midY;
         return;
       }
 
       if (dragActive && pointers.size === 1) {
         const now = performance.now();
+        const dx = e.clientX - lastX;
         const dy = e.clientY - lastY;
         const dt = Math.max(0.004, (now - lastMoveTime) * 0.001);
-        client.panPixels(dy);
+        client.panPixels2d(dx, dy);
+        velX = velX * 0.45 + (dx / dt) * 0.55;
         velY = velY * 0.45 + (dy / dt) * 0.55;
+        lastX = e.clientX;
         lastY = e.clientY;
         lastMoveTime = now;
+        syncHoverAndSound(tilesRef.current, localX, localY);
       }
     };
 
@@ -237,8 +301,17 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
       }
       if (pointers.size === 0 && dragActive && client) {
         dragActive = false;
-        if (performance.now() - lastMoveTime < 85 && Math.abs(velY) > 60) {
-          client.setFling(velY);
+        if (performance.now() - lastMoveTime < 85 && Math.hypot(velX, velY) > 60) {
+          client.setFling2d(velX, velY);
+        }
+      }
+    };
+
+    const onPointerLeave = () => {
+      if (pointers.size === 0) {
+        pointerPosRef.current = null;
+        if (!keyboardFocusRef.current) {
+          hoveredTileIdRef.current = null;
         }
       }
     };
@@ -247,26 +320,34 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
       const client = clientRef.current;
       if (!client) return;
       e.preventDefault();
+      soundRef.current?.unlock();
 
       const rect = canvas.getBoundingClientRect();
+      const localX = e.clientX - rect.left;
       const localY = e.clientY - rect.top;
+      pointerPosRef.current = { x: localX, y: localY };
+      keyboardFocusRef.current = false;
+
       const shouldZoom =
-        e.ctrlKey || e.metaKey || e.shiftKey || wheelModeRef.current === 'zoom';
+        e.ctrlKey || e.metaKey || wheelModeRef.current === 'zoom';
 
       if (shouldZoom) {
-        // Normalize wheel delta cleanly across mice & trackpads
         const dy = Math.sign(e.deltaY) * Math.min(180, Math.abs(e.deltaY));
         const deltaLog = dy * (e.ctrlKey ? 0.0065 : 0.0032);
-        client.zoomAt(deltaLog, localY);
+        client.zoomAt2d(deltaLog, localX, localY);
+      } else if (e.shiftKey) {
+        // Shift+Wheel pans horizontally left/right
+        client.panPixels2d(-e.deltaY * 1.05, 0);
       } else {
-        // Scroll down (deltaY > 0) reveals future (moves timeline upward = negative pan)
-        client.panPixels(-e.deltaY * 1.05);
+        // 2D trackpad/wheel scroll in all directions (top, bottom, left, right)
+        client.panPixels2d(-e.deltaX * 1.05, -e.deltaY * 1.05);
       }
     };
 
     const onDoubleClick = (e: MouseEvent) => {
       const client = clientRef.current;
       if (!client) return;
+      soundRef.current?.unlock();
       const rect = canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
@@ -280,6 +361,7 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
     canvas.addEventListener('pointermove', onPointerMove);
     canvas.addEventListener('pointerup', onPointerUpOrCancel);
     canvas.addEventListener('pointercancel', onPointerUpOrCancel);
+    canvas.addEventListener('pointerleave', onPointerLeave);
     canvas.addEventListener('wheel', onWheel, { passive: false });
     canvas.addEventListener('dblclick', onDoubleClick);
 
@@ -288,31 +370,50 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', onPointerUpOrCancel);
       canvas.removeEventListener('pointercancel', onPointerUpOrCancel);
+      canvas.removeEventListener('pointerleave', onPointerLeave);
       canvas.removeEventListener('wheel', onWheel);
       canvas.removeEventListener('dblclick', onDoubleClick);
     };
-  }, []);
+  }, [syncHoverAndSound]);
 
-  // Keyboard navigation
+  // Keyboard navigation (4-direction arrows + WASD + zoom + mute)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const client = clientRef.current;
       if (!client) return;
+      soundRef.current?.unlock();
       const vh = window.innerHeight || 800;
+      const vw = window.innerWidth || 1280;
       if (e.key === '=' || e.key === '+') {
         e.preventDefault();
-        client.zoomAt(-0.22, vh * 0.5);
+        client.zoomAt2d(-0.22, vw * 0.5, vh * 0.5);
       } else if (e.key === '-' || e.key === '_') {
         e.preventDefault();
-        client.zoomAt(0.22, vh * 0.5);
-      } else if (e.key === 'ArrowDown') {
+        client.zoomAt2d(0.22, vw * 0.5, vh * 0.5);
+      } else if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') {
         e.preventDefault();
-        client.panPixels(-120);
-      } else if (e.key === 'ArrowUp') {
+        keyboardFocusRef.current = true;
+        pointerPosRef.current = null;
+        client.panPixels2d(0, -120);
+      } else if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') {
         e.preventDefault();
-        client.panPixels(120);
+        keyboardFocusRef.current = true;
+        pointerPosRef.current = null;
+        client.panPixels2d(0, 120);
+      } else if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
+        e.preventDefault();
+        keyboardFocusRef.current = true;
+        pointerPosRef.current = null;
+        client.panPixels2d(120, 0);
+      } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') {
+        e.preventDefault();
+        keyboardFocusRef.current = true;
+        pointerPosRef.current = null;
+        client.panPixels2d(-120, 0);
       } else if (e.key === 'n' || e.key === 'N') {
         client.jumpToNow();
+      } else if (e.key === 'm' || e.key === 'M') {
+        setSoundEnabled((prev) => !prev);
       } else if (e.key === ' ') {
         e.preventDefault();
         client.setAutopilot(0);
@@ -548,6 +649,23 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
           <span>{wheelMode === 'scroll' ? 'SCRL' : 'ZOOM'}</span>
         </button>
 
+        {/* Sound Toggle */}
+        <button
+          type="button"
+          title={soundEnabled ? 'Mute tile switch sound (M)' : 'Enable tile switch sound (M)'}
+          onClick={() => {
+            soundRef.current?.unlock();
+            setSoundEnabled((prev) => !prev);
+          }}
+          className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border transition ${
+            soundEnabled
+              ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25'
+              : 'border-slate-800 bg-slate-900/90 text-slate-500 hover:text-slate-300'
+          }`}
+        >
+          {soundEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+        </button>
+
         {/* Jump to NOW */}
         <button
           type="button"
@@ -566,9 +684,9 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
             <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-slate-700/80 bg-[#060913]/90 px-3.5 py-1.5 text-[11px] text-slate-300 shadow-lg backdrop-blur">
               <HelpCircle className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
               <span>
-                Drag to scroll endlessly • <span className="text-cyan-200">Ctrl+Wheel</span> / Pinch
-                / <span className="text-cyan-200">+ −</span> to zoom infinitely •{' '}
-                <span className="text-emerald-200">Double-click</span> any tile to fill screen
+                Drag or arrow-pan endlessly in all directions (top, bottom, left, right) •{' '}
+                <span className="text-cyan-200">Ctrl+Wheel</span> / Pinch to zoom •{' '}
+                <span className="text-emerald-200">Hover</span> squares for highlight &amp; sound
               </span>
               <button
                 type="button"
@@ -606,25 +724,26 @@ export function ChronoTilePage({ onNavigate }: ChronoTilePageProps) {
 }
 
 function pickTileIndexAt(tiles: TileRecord[], x: number, y: number): number {
+  // Prefer visible square tiles over collapsed dots so hovering inside a square stays stable
+  for (let i = tiles.length - 1; i >= 0; i--) {
+    const t = tiles[i];
+    if (
+      t.morphT >= 0.35 &&
+      y >= t.yTop &&
+      y <= t.yBottom &&
+      x >= t.xLeft &&
+      x <= t.xLeft + t.width
+    ) {
+      return i;
+    }
+  }
   for (let i = tiles.length - 1; i >= 0; i--) {
     const t = tiles[i];
     if (y >= t.yTop && y <= t.yBottom && x >= t.xLeft && x <= t.xLeft + t.width) {
       return i;
     }
   }
-  // If user clicked slightly outside narrow dot spine, pick the enclosing vertical tile
-  for (let i = tiles.length - 1; i >= 0; i--) {
-    const t = tiles[i];
-    if (y >= t.yTop && y <= t.yBottom) {
-      return i;
-    }
-  }
   return -1;
-}
-
-function pickTileIdAt(tiles: TileRecord[], x: number, y: number): string | null {
-  const idx = pickTileIndexAt(tiles, x, y);
-  return idx >= 0 ? tiles[idx].idKey : null;
 }
 
 function drawCanvas(
@@ -635,7 +754,8 @@ function drawCanvas(
   tiles: TileRecord[],
   hud: HudState,
   landmarks: LandmarkItem[],
-  hoveredId: string | null
+  hoveredId: string | null,
+  showCenterReticle: boolean
 ) {
   ctx.save();
   ctx.scale(dpr, dpr);
@@ -649,14 +769,15 @@ function drawCanvas(
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, vw, vh);
 
-  // 2. Subtle center telescope axis hairline (dots collapse cleanly onto this axis)
-  const cx = vw * 0.5;
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(cx, 0);
-  ctx.lineTo(cx, vh);
-  ctx.stroke();
+  // 2. Subtle X=0 vertical meridian when visible
+  if (Number.isFinite(hud.nowScreenX) && hud.nowScreenX >= -40 && hud.nowScreenX <= vw + 40) {
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.12)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(hud.nowScreenX, 0);
+    ctx.lineTo(hud.nowScreenX, vh);
+    ctx.stroke();
+  }
 
   // Identify deepest solo tile so only one floating header pins at top-left without overlapping
   let deepestSoloIdx = -1;
@@ -667,88 +788,22 @@ function drawCanvas(
     }
   }
 
-  // 3. Render tiles back-to-front (macro containers -> primary tiles -> blooming/dot children)
+  // 3. Render 2D square tiles back-to-front (macro containers -> primary squares -> blooming/dot children)
+  let hoveredIdx = -1;
   for (let i = 0; i < tiles.length; i++) {
     const t = tiles[i];
-    const h = t.yBottom - t.yTop;
-    const cy = (t.yTop + t.yBottom) * 0.5;
-
-    if (t.yBottom < -40 || t.yTop > vh + 40) continue;
-
-    // A) Dot phase (collapsed sub-tile nested inside its parent tile!)
-    if (t.morphT < 0.14) {
-      const r = Math.max(1.6, Math.min(3.4, h * 0.42));
-      const alpha = Math.min(1, t.opacity * 0.95);
-      // Soft outer halo
-      ctx.fillStyle = `hsla(${t.hue}, ${t.sat}%, ${t.light + 10}%, ${alpha * 0.22})`;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r * 2.3, 0, Math.PI * 2);
-      ctx.fill();
-      // Luminous bead core
-      ctx.fillStyle = `hsla(${t.hue}, ${t.sat}%, ${t.light + 18}%, ${alpha})`;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r, 0, Math.PI * 2);
-      ctx.fill();
-      continue;
+    if (hoveredId !== null && hoveredId === t.idKey) {
+      hoveredIdx = i;
+      continue; // Draw hovered square last so its luminous border & glow sit cleanly on top
     }
+    drawSingleSquareTile(ctx, vw, vh, t, i === deepestSoloIdx, false);
+  }
 
-    // B) Blooming or full tile (including solo viewport-filling containers)
-    const gap = h > 16 ? 3.5 : Math.max(0.75, h * 0.15);
-    const ry = Math.max(-40, t.yTop + gap * 0.5);
-    const rb = Math.min(vh + 40, t.yBottom - gap * 0.5);
-    const rh = Math.max(2.5, rb - ry);
-    const radius = Math.min(t.borderRadius, rh * 0.5, t.width * 0.5);
-
-    const isHovered = hoveredId !== null && hoveredId === t.idKey;
-    const fillBase = t.isSolo ? 0.08 : t.isPrimary ? 0.14 : 0.075;
-    const fillAlpha = (fillBase + (isHovered ? 0.07 : 0) + (t.containsNow ? 0.04 : 0)) * t.opacity;
-
-    const grad = ctx.createLinearGradient(t.xLeft, ry, t.xLeft + t.width, rb);
-    grad.addColorStop(0, `hsla(${t.hue}, ${t.sat}%, ${t.light + 6}%, ${fillAlpha * 1.15})`);
-    grad.addColorStop(1, `hsla(${t.hue}, ${t.sat}%, ${t.light - 8}%, ${fillAlpha * 0.65})`);
-
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.roundRect(t.xLeft, ry, t.width, rh, radius);
-    ctx.fill();
-
-    const strokeAlpha =
-      (t.containsNow ? 0.85 : isHovered ? 0.9 : t.isPrimary ? 0.58 : 0.26) * t.opacity;
-    ctx.strokeStyle = t.containsNow
-      ? `rgba(52, 211, 153, ${strokeAlpha})`
-      : `hsla(${t.hue}, ${t.sat}%, ${t.light + 16}%, ${strokeAlpha})`;
-    ctx.lineWidth = isHovered || t.containsNow ? 1.5 : t.isPrimary ? 1.15 : 0.85;
-    ctx.stroke();
-
-    // Label rendering
-    if (t.labelAlpha > 0.05 && t.width > 90) {
-      const fontSize = t.isSolo ? 13 : t.isPrimary ? 13 : 11;
-      let labelY = t.yTop + 10;
-      if (i === deepestSoloIdx && t.yTop < 104) {
-        labelY = Math.min(t.yBottom - 26, 108);
-      }
-      if (labelY >= -16 && labelY <= vh + 16) {
-        ctx.fillStyle = t.containsNow
-          ? `rgba(167, 243, 208, ${t.labelAlpha})`
-          : `rgba(241, 245, 249, ${t.labelAlpha * 0.95})`;
-        ctx.font = `${t.isPrimary || t.isSolo ? 600 : 500} ${fontSize}px "Space Grotesk", sans-serif`;
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'top';
-        ctx.fillText(t.label, t.xLeft + 14, labelY);
-
-        if (t.sub && t.width > 180) {
-          ctx.fillStyle = `rgba(148, 163, 184, ${t.labelAlpha * 0.78})`;
-          ctx.font = '500 10.5px "JetBrains Mono", monospace';
-          ctx.textAlign = 'right';
-          ctx.fillText(t.sub, t.xLeft + t.width - 14, labelY + 1);
-        }
-      }
-    }
+  if (hoveredIdx >= 0) {
+    drawSingleSquareTile(ctx, vw, vh, tiles[hoveredIdx], hoveredIdx === deepestSoloIdx, true);
   }
 
   // 4. Landmark hairline markers visible on screen
-  const railLeft = Math.max(16, cx - (vw >= 640 ? Math.min(760, vw * 0.72) : vw - 24) * 0.5);
-  const railRight = vw - railLeft;
   for (let i = 0; i < landmarks.length; i++) {
     const lm = landmarks[i];
     if (!lm.visible || lm.isNow) continue;
@@ -760,8 +815,8 @@ function drawCanvas(
     ctx.strokeStyle = 'rgba(251, 191, 36, 0.35)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(railLeft, y);
-    ctx.lineTo(railRight, y);
+    ctx.moveTo(16, y);
+    ctx.lineTo(vw - 16, y);
     ctx.stroke();
     ctx.restore();
 
@@ -769,29 +824,32 @@ function drawCanvas(
     ctx.font = '500 10.5px "JetBrains Mono", monospace';
     ctx.textAlign = 'right';
     ctx.textBaseline = 'bottom';
-    ctx.fillText(`★ ${lm.name} (${lm.era})`, railRight - 8, y - 3);
+    ctx.fillText(`★ ${lm.name} (${lm.era})`, vw - 24, y - 3);
   }
 
-  // 5. Live pulsing NOW horizontal laser marker
+  // 5. Live pulsing NOW horizontal laser marker + X=0 diamond
   if (hud.nowVisible) {
     const y = hud.nowScreenY;
+    const diamondX =
+      Number.isFinite(hud.nowScreenX) && hud.nowScreenX >= 0 && hud.nowScreenX <= vw
+        ? hud.nowScreenX
+        : vw * 0.5;
     ctx.save();
     ctx.strokeStyle = 'rgba(52, 211, 153, 0.92)';
     ctx.lineWidth = 1.6;
     ctx.shadowColor = 'rgba(16, 185, 129, 0.7)';
     ctx.shadowBlur = 10;
     ctx.beginPath();
-    ctx.moveTo(railLeft - 8, y);
-    ctx.lineTo(railRight + 8, y);
+    ctx.moveTo(12, y);
+    ctx.lineTo(vw - 12, y);
     ctx.stroke();
 
-    // Center diamond
     ctx.fillStyle = '#34d399';
     ctx.beginPath();
-    ctx.moveTo(cx, y - 4.5);
-    ctx.lineTo(cx + 4.5, y);
-    ctx.lineTo(cx, y + 4.5);
-    ctx.lineTo(cx - 4.5, y);
+    ctx.moveTo(diamondX, y - 4.5);
+    ctx.lineTo(diamondX + 4.5, y);
+    ctx.lineTo(diamondX, y + 4.5);
+    ctx.lineTo(diamondX - 4.5, y);
     ctx.closePath();
     ctx.fill();
 
@@ -800,9 +858,178 @@ function drawCanvas(
     ctx.textAlign = 'left';
     ctx.textBaseline = 'bottom';
     ctx.fillStyle = '#6ee7b7';
-    ctx.fillText('NOW', railLeft + 4, y - 4);
+    ctx.fillText('NOW', 20, y - 4);
     ctx.restore();
   }
 
+  // 6. Subtle center reticle during keyboard arrow panning
+  if (showCenterReticle) {
+    const cx = vw * 0.5;
+    const cy = vh * 0.5;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(cx - 10, cy);
+    ctx.lineTo(cx - 4, cy);
+    ctx.moveTo(cx + 4, cy);
+    ctx.lineTo(cx + 10, cy);
+    ctx.moveTo(cx, cy - 10);
+    ctx.lineTo(cx, cy - 4);
+    ctx.moveTo(cx, cy + 4);
+    ctx.lineTo(cx, cy + 10);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+function drawSingleSquareTile(
+  ctx: CanvasRenderingContext2D,
+  vw: number,
+  vh: number,
+  t: TileRecord,
+  isDeepestSolo: boolean,
+  isHovered: boolean
+) {
+  const h = t.yBottom - t.yTop;
+  const cy = (t.yTop + t.yBottom) * 0.5;
+  const tileCx = t.xLeft + t.width * 0.5;
+
+  if (t.yBottom < -40 || t.yTop > vh + 40 || t.xLeft + t.width < -40 || t.xLeft > vw + 40) {
+    return;
+  }
+
+  // A) Dot phase (collapsed sub-square nested inside its parent square)
+  if (t.morphT < 0.14) {
+    const r = Math.max(1.6, Math.min(3.4, h * 0.42)) * (isHovered ? 1.5 : 1.0);
+    const alpha = Math.min(1, t.opacity * 0.95);
+    ctx.fillStyle = isHovered
+      ? `rgba(125, 211, 252, ${alpha * 0.45})`
+      : `hsla(${t.hue}, ${t.sat}%, ${t.light + 10}%, ${alpha * 0.22})`;
+    ctx.beginPath();
+    ctx.arc(tileCx, cy, r * 2.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = isHovered
+      ? `rgba(224, 242, 254, ${alpha})`
+      : `hsla(${t.hue}, ${t.sat}%, ${t.light + 18}%, ${alpha})`;
+    ctx.beginPath();
+    ctx.arc(tileCx, cy, r, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+
+  // B) Blooming or full square tile (uniform gutter on all 4 sides preserves 1:1 square aspect)
+  const gap = h > 16 ? 3.5 : Math.max(0.75, h * 0.15);
+  const maxDim = Math.max(vw, vh);
+  let rx = t.xLeft + gap * 0.5;
+  let rw = Math.max(2.5, t.width - gap);
+  let ry = t.yTop + gap * 0.5;
+  let rh = Math.max(2.5, h - gap);
+  if (h > maxDim * 4) {
+    const x1 = Math.max(-40, rx);
+    const x2 = Math.min(vw + 40, rx + rw);
+    const y1 = Math.max(-40, ry);
+    const y2 = Math.min(vh + 40, ry + rh);
+    rx = x1;
+    rw = Math.max(2.5, x2 - x1);
+    ry = y1;
+    rh = Math.max(2.5, y2 - y1);
+  }
+  const radius = Math.min(t.borderRadius, rh * 0.5, rw * 0.5);
+
+  const fillBase = t.isSolo ? 0.08 : t.isPrimary ? 0.14 : 0.075;
+  const fillAlpha = (fillBase + (isHovered ? 0.22 : 0) + (t.containsNow ? 0.05 : 0)) * t.opacity;
+
+  const grad = ctx.createLinearGradient(rx, ry, rx + rw, ry + rh);
+  if (isHovered) {
+    grad.addColorStop(0, `hsla(${t.hue}, ${Math.min(95, t.sat + 12)}%, ${Math.min(82, t.light + 16)}%, ${Math.min(0.65, fillAlpha * 1.25)})`);
+    grad.addColorStop(1, `hsla(${t.hue}, ${t.sat}%, ${t.light}%, ${Math.min(0.45, fillAlpha * 0.85)})`);
+  } else {
+    grad.addColorStop(0, `hsla(${t.hue}, ${t.sat}%, ${t.light + 6}%, ${fillAlpha * 1.15})`);
+    grad.addColorStop(1, `hsla(${t.hue}, ${t.sat}%, ${t.light - 8}%, ${fillAlpha * 0.65})`);
+  }
+
+  ctx.save();
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.roundRect(rx, ry, rw, rh, radius);
+  ctx.fill();
+
+  const strokeAlpha =
+    (isHovered ? 0.98 : t.containsNow ? 0.85 : t.isPrimary ? 0.58 : 0.26) * t.opacity;
+  if (isHovered) {
+    ctx.shadowColor = 'rgba(56, 189, 248, 0.85)';
+    ctx.shadowBlur = 18;
+    ctx.strokeStyle = `rgba(224, 242, 254, ${strokeAlpha})`;
+    ctx.lineWidth = 2.4;
+  } else {
+    ctx.strokeStyle = t.containsNow
+      ? `rgba(52, 211, 153, ${strokeAlpha})`
+      : `hsla(${t.hue}, ${t.sat}%, ${t.light + 16}%, ${strokeAlpha})`;
+    ctx.lineWidth = t.containsNow ? 1.5 : t.isPrimary ? 1.15 : 0.85;
+  }
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  // Crisp corner bracket accent on highlighted square
+  if (isHovered && rw > 28 && rh > 28) {
+    const tick = Math.min(10, rw * 0.16);
+    const pad = 4;
+    ctx.strokeStyle = 'rgba(125, 211, 252, 0.95)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    // Top-left
+    ctx.moveTo(rx + pad, ry + pad + tick);
+    ctx.lineTo(rx + pad, ry + pad);
+    ctx.lineTo(rx + pad + tick, ry + pad);
+    // Top-right
+    ctx.moveTo(rx + rw - pad - tick, ry + pad);
+    ctx.lineTo(rx + rw - pad, ry + pad);
+    ctx.lineTo(rx + rw - pad, ry + pad + tick);
+    // Bottom-right
+    ctx.moveTo(rx + rw - pad, ry + rh - pad - tick);
+    ctx.lineTo(rx + rw - pad, ry + rh - pad);
+    ctx.lineTo(rx + rw - pad - tick, ry + rh - pad);
+    // Bottom-left
+    ctx.moveTo(rx + pad + tick, ry + rh - pad);
+    ctx.lineTo(rx + pad, ry + rh - pad);
+    ctx.lineTo(rx + pad, ry + rh - pad - tick);
+    ctx.stroke();
+  }
+
+  // Label rendering clipped cleanly inside the square
+  if (t.labelAlpha > 0.05 && rw > 46 && rh > 28) {
+    ctx.beginPath();
+    ctx.roundRect(rx, ry, rw, rh, radius);
+    ctx.clip();
+
+    const fontSize = t.isSolo ? 13 : rw < 96 ? 10 : t.isPrimary ? 12.5 : 11;
+    let labelY = ry + 9;
+    if (isDeepestSolo && ry < 104) {
+      labelY = Math.min(ry + rh - 26, 108);
+    }
+    if (labelY >= -16 && labelY <= vh + 16) {
+      ctx.fillStyle = isHovered
+        ? `rgba(255, 255, 255, ${Math.min(1, t.labelAlpha * 1.05)})`
+        : t.containsNow
+          ? `rgba(167, 243, 208, ${t.labelAlpha})`
+          : `rgba(241, 245, 249, ${t.labelAlpha * 0.95})`;
+      ctx.font = `${t.isPrimary || t.isSolo || isHovered ? 600 : 500} ${fontSize}px "Space Grotesk", sans-serif`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(t.label, rx + 10, labelY);
+
+      if (t.sub && rh > 44 && rw > 72) {
+        ctx.fillStyle = isHovered
+          ? `rgba(186, 230, 253, ${t.labelAlpha * 0.92})`
+          : `rgba(148, 163, 184, ${t.labelAlpha * 0.78})`;
+        ctx.font = '500 10px "JetBrains Mono", monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(t.sub, rx + 10, labelY + fontSize + 4);
+      }
+    }
+  }
   ctx.restore();
 }

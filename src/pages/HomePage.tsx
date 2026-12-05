@@ -152,9 +152,10 @@ export function HomePage({ onNavigate }: HomePageProps) {
                   <code className="rounded bg-slate-900 px-1.5 py-0.5 text-xs text-cyan-300">
                     wasm32
                   </code>{' '}
-                  fixed-point engine. Scroll top-to-bottom endlessly, zoom in until a single time
-                  tile fills the screen, or zoom out until epochs collapse into glowing dots nested
-                  inside larger parent tiles.
+                  fixed-point engine. Scroll endlessly in every direction—top, bottom, left, and
+                  right—across square tiles that glow and chime as you move across them, zoom in
+                  until a single square fills the screen, or zoom out until epochs collapse into
+                  dots.
                 </p>
 
                 <div className="mt-4 flex flex-wrap gap-2 text-[11px] font-mono text-slate-300">

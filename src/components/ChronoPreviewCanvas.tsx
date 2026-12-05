@@ -43,10 +43,11 @@ export function ChronoPreviewCanvas() {
         lastTime = nowPerf;
         const elapsed = (nowPerf - startTime) * 0.001;
 
-        // Smooth ping-pong zoom across 7 orders of magnitude (-0.6 .. +6.4)
+        // Smooth ping-pong zoom across 7 orders of magnitude (-0.6 .. +6.4) + gentle 2D drift
         const wave = Math.sin(elapsed * 0.42);
         const targetSpan = 2.9 + 3.4 * wave;
         client.setLog10Span(targetSpan);
+        client.panPixels2d(Math.cos(elapsed * 0.55) * 18 * dt, 0);
 
         const nowMs = Date.now();
         const count = client.tick(dt, nowMs, vw, vh);
@@ -55,7 +56,7 @@ export function ChronoPreviewCanvas() {
 
         if (nowPerf - lastHudUpdate > 140) {
           lastHudUpdate = nowPerf;
-          setScaleBadge(`${hud.scaleLabel} • ${hud.tileCount} tiles`);
+          setScaleBadge(`${hud.scaleLabel} • ${hud.tileCount} squares`);
         }
 
         ctx.save();
@@ -67,33 +68,29 @@ export function ChronoPreviewCanvas() {
         ctx.fillStyle = bg;
         ctx.fillRect(0, 0, vw, vh);
 
-        const cx = vw * 0.5;
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.08)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(cx, 0);
-        ctx.lineTo(cx, vh);
-        ctx.stroke();
-
         for (let i = 0; i < tiles.length; i++) {
           const t = tiles[i];
           const h = t.yBottom - t.yTop;
           const cy = (t.yTop + t.yBottom) * 0.5;
-          if (t.yBottom < -8 || t.yTop > vh + 8) continue;
+          const tileCx = t.xLeft + t.width * 0.5;
+          if (t.yBottom < -8 || t.yTop > vh + 8 || t.xLeft + t.width < -8 || t.xLeft > vw + 8) {
+            continue;
+          }
 
           if (t.morphT < 0.14) {
             const r = Math.max(1.4, Math.min(2.8, h * 0.35));
             ctx.fillStyle = `hsla(${t.hue}, ${t.sat}%, ${t.light + 12}%, ${Math.min(1, t.opacity * 0.9)})`;
             ctx.beginPath();
-            ctx.arc(cx, cy, r, 0, Math.PI * 2);
+            ctx.arc(tileCx, cy, r, 0, Math.PI * 2);
             ctx.fill();
             continue;
           }
 
-          const padY = h > 14 ? 2 : 0.6;
-          const ry = Math.max(-24, t.yTop + padY * 0.5);
-          const rb = Math.min(vh + 24, t.yBottom - padY * 0.5);
-          const rh = Math.max(2, rb - ry);
+          const gap = h > 14 ? 2 : 0.6;
+          const rx = t.xLeft + gap * 0.5;
+          const rw = Math.max(2, t.width - gap);
+          const ry = t.yTop + gap * 0.5;
+          const rh = Math.max(2, h - gap);
 
           const fillAlpha = t.isPrimary ? 0.16 : 0.07;
           ctx.fillStyle = `hsla(${t.hue}, ${t.sat}%, ${t.light}%, ${fillAlpha * t.opacity})`;
@@ -101,17 +98,22 @@ export function ChronoPreviewCanvas() {
           ctx.lineWidth = t.isPrimary ? 1.2 : 0.8;
 
           ctx.beginPath();
-          ctx.roundRect(t.xLeft, ry, t.width, rh, Math.min(t.borderRadius, rh * 0.5));
+          ctx.roundRect(rx, ry, rw, rh, Math.min(t.borderRadius, rh * 0.5, rw * 0.5));
           ctx.fill();
           ctx.stroke();
 
-          if (t.labelAlpha > 0.15 && t.width > 80) {
+          if (t.labelAlpha > 0.15 && rw > 48 && rh > 24) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.roundRect(rx, ry, rw, rh, Math.min(t.borderRadius, rh * 0.5, rw * 0.5));
+            ctx.clip();
             ctx.fillStyle = `rgba(226, 232, 240, ${t.labelAlpha * 0.9})`;
             ctx.font = '500 10px "JetBrains Mono", monospace';
             ctx.textAlign = 'left';
             ctx.textBaseline = 'top';
-            const ly = Math.max(6, Math.min(rb - 14, ry + 6));
-            ctx.fillText(t.label, t.xLeft + 9, ly);
+            const ly = Math.max(6, Math.min(ry + rh - 14, ry + 6));
+            ctx.fillText(t.label, rx + 7, ly);
+            ctx.restore();
           }
         }
 

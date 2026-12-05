@@ -31,13 +31,28 @@ pub extern "C" fn pan_pixels(dy_pixels: f64) {
 }
 
 #[no_mangle]
+pub extern "C" fn pan_pixels_2d(dx_pixels: f64, dy_pixels: f64) {
+    eng().pan_pixels_2d(dx_pixels, dy_pixels);
+}
+
+#[no_mangle]
 pub extern "C" fn set_fling(vy_px_per_sec: f64) {
     eng().set_fling(vy_px_per_sec);
 }
 
 #[no_mangle]
+pub extern "C" fn set_fling_2d(vx_px_per_sec: f64, vy_px_per_sec: f64) {
+    eng().set_fling_2d(vx_px_per_sec, vy_px_per_sec);
+}
+
+#[no_mangle]
 pub extern "C" fn zoom_at(delta_log10: f64, anchor_y: f64) {
     eng().zoom_at(delta_log10, anchor_y);
+}
+
+#[no_mangle]
+pub extern "C" fn zoom_at_2d(delta_log10: f64, anchor_x: f64, anchor_y: f64) {
+    eng().zoom_at_2d(delta_log10, anchor_x, anchor_y);
 }
 
 #[no_mangle]

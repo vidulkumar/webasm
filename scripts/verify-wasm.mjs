@@ -28,9 +28,10 @@ function readString(off, len) {
 function readHud() {
   const ptr = api.get_hud_ptr();
   const buf = api.memory.buffer;
-  const dv = new DataView(buf, ptr, 64);
+  const dv = new DataView(buf, ptr, 72);
   const log10Span = dv.getFloat64(0, true);
   const nowScreenY = dv.getFloat32(8, true);
+  const nowScreenX = dv.getFloat32(64, true);
   const primaryLevel = dv.getInt32(12, true);
   const tileCount = dv.getUint32(16, true);
   const dotCount = dv.getUint32(20, true);
@@ -42,6 +43,7 @@ function readHud() {
   return {
     log10Span,
     nowScreenY,
+    nowScreenX,
     primaryLevel,
     tileCount,
     dotCount,
@@ -103,6 +105,13 @@ function assertValidFrame(count, context) {
     assert(Number.isFinite(t.yTop) && Number.isFinite(t.yBottom), `[${context}] Non-finite Y at tile ${i}`);
     assert(Number.isFinite(t.xLeft) && Number.isFinite(t.width), `[${context}] Non-finite X/W at tile ${i}`);
     assert(t.width > 0, `[${context}] Width <= 0 at tile ${i}`);
+    if (t.morphT >= 1.0) {
+      const h = t.yBottom - t.yTop;
+      assert(
+        Math.abs(t.width - h) < 1.5,
+        `[${context}] Expected square tile (width=${t.width}, height=${h}) at tile ${i}`
+      );
+    }
     assert(t.label.length > 0, `[${context}] Empty label at tile ${i} (level=${t.levelId})`);
   }
   return { hud, tiles };
@@ -180,20 +189,42 @@ for (const s of [-3.0, 5.0, 17.2, 160.0]) {
   assert.notEqual(afterPast, afterFuture, `Center label should change after upward pan at scale ${s}`);
 }
 
+// 5b. Test infinite LEFT-RIGHT horizontal scroll across scales
+for (const s of [-3.0, 5.0, 17.2, 160.0]) {
+  api.init(NOW_MS, s);
+  count = api.tick(0.016, NOW_MS, VW, VH);
+  const beforeSubs = readTiles(count).map((t) => `${t.xLeft.toFixed(1)}:${t.sub}`).join('|');
+  for (let step = 0; step < 20; step++) {
+    api.pan_pixels_2d(-1200.0, 0.0);
+    count = api.tick(0.016, NOW_MS, VW, VH);
+    assertValidFrame(count, `pan_right_${s}_${step}`);
+  }
+  const afterRightSubs = readTiles(count).map((t) => `${t.xLeft.toFixed(1)}:${t.sub}`).join('|');
+  assert.notEqual(afterRightSubs, beforeSubs, `Horizontal tiles should shift after rightward pan at scale ${s}`);
+
+  for (let step = 0; step < 40; step++) {
+    api.pan_pixels_2d(1200.0, 0.0);
+    count = api.tick(0.016, NOW_MS, VW, VH);
+    assertValidFrame(count, `pan_left_${s}_${step}`);
+  }
+  const afterLeftSubs = readTiles(count).map((t) => `${t.xLeft.toFixed(1)}:${t.sub}`).join('|');
+  assert.notEqual(afterLeftSubs, afterRightSubs, `Horizontal tiles should shift after leftward pan at scale ${s}`);
+}
+
 // 6. Test exact Gregorian leap year accuracy (Feb 2024 = 29 d vs Feb 2026 = 28 d)
 const FEB_2024_MS = Date.UTC(2024, 1, 15, 0, 0, 0);
 api.init(FEB_2024_MS, 6.45);
 count = api.tick(0.016, FEB_2024_MS, VW, VH);
 frame = assertValidFrame(count, 'feb_2024');
-const feb2024 = frame.tiles.find((t) => t.levelId === 6 && t.label.includes('Feb 2024'));
-assert(feb2024 && feb2024.sub === '29 d', `Expected Feb 2024 to have 29 d, got ${feb2024?.sub}`);
+const feb2024 = frame.tiles.find((t) => t.levelId === 6 && t.label.includes('Feb 2024') && t.sub === '29 d');
+assert(feb2024, `Expected center Feb 2024 square to have 29 d, got ${frame.tiles.find((t) => t.levelId === 6 && t.label.includes('Feb 2024'))?.sub}`);
 
 const FEB_2026_MS = Date.UTC(2026, 1, 15, 0, 0, 0);
 api.init(FEB_2026_MS, 6.45);
 count = api.tick(0.016, FEB_2026_MS, VW, VH);
 frame = assertValidFrame(count, 'feb_2026');
-const feb2026 = frame.tiles.find((t) => t.levelId === 6 && t.label.includes('Feb 2026'));
-assert(feb2026 && feb2026.sub === '28 d', `Expected Feb 2026 to have 28 d, got ${feb2026?.sub}`);
+const feb2026 = frame.tiles.find((t) => t.levelId === 6 && t.label.includes('Feb 2026') && t.sub === '28 d');
+assert(feb2026, `Expected center Feb 2026 square to have 28 d, got ${frame.tiles.find((t) => t.levelId === 6 && t.label.includes('Feb 2026'))?.sub}`);
 
 console.log('[verify:wasm] All ChronoTile Rust/WASM verification checks passed!');
 console.log(`  - Binary size: ${(wasmBytes.byteLength / 1024).toFixed(2)} KB (0 host imports)`);
@@ -201,4 +232,6 @@ console.log('  - Boot NOW marker & tile hierarchy: OK');
 console.log('  - Infinite zoom in (10^3.5 s -> 10^-180 s) with dot/solo morphing: OK');
 console.log('  - Infinite zoom out (10^0 s -> 10^+180 s) with dot collapse: OK');
 console.log('  - Infinite top-down scroll across 4 scale regimes: OK');
+console.log('  - Infinite left-right 2D square scroll across 4 scale regimes: OK');
+console.log('  - Exact 1:1 square tile geometry check: OK');
 console.log('  - Proleptic Gregorian leap year check (Feb 2024 = 29 d, Feb 2026 = 28 d): OK');

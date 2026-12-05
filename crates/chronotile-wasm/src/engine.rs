@@ -4,8 +4,8 @@ use crate::bigtime::{pow10_f64, BigTime};
 use crate::calendar::{civil_from_days, days_from_civil, days_in_month, month_short, weekday_short};
 use core::fmt::{self, Write};
 
-pub const MAX_TILES: usize = 2048;
-pub const MAX_STRINGS: usize = 65536;
+pub const MAX_TILES: usize = 4096;
+pub const MAX_STRINGS: usize = 131072;
 pub const MAX_BREADCRUMBS: usize = 6;
 pub const LANDMARK_COUNT: usize = 11;
 
@@ -75,15 +75,30 @@ impl TileRecord {
 
 #[derive(Clone, Copy)]
 enum TargetAnchor {
-    Big { start: BigTime, target_log10: f64 },
-    UltraMicro { exp10: i32, index: i64, target_log10: f64 },
-    UltraMacro { y_exp: i32, index: i64, target_log10: f64 },
+    Big {
+        start: BigTime,
+        x_big: BigTime,
+        target_log10: f64,
+    },
+    UltraMicro {
+        exp10: i32,
+        index: i64,
+        col_index: i64,
+        target_log10: f64,
+    },
+    UltraMacro {
+        y_exp: i32,
+        index: i64,
+        col_index: i64,
+        target_log10: f64,
+    },
 }
 
 impl TargetAnchor {
     const fn empty() -> Self {
         Self::Big {
             start: BigTime::zero(),
+            x_big: BigTime::zero(),
             target_log10: 0.0,
         }
     }
@@ -107,6 +122,8 @@ pub struct HudState {
     pub solo_label_off: u32,
     pub solo_label_len: u32,
     pub span_exp_i32: i32,
+    pub now_screen_x: f32,
+    pub _pad_hud: u32,
 }
 
 impl HudState {
@@ -127,6 +144,8 @@ impl HudState {
             solo_label_off: 0,
             solo_label_len: 0,
             span_exp_i32: 0,
+            now_screen_x: 0.0,
+            _pad_hud: 0,
         }
     }
 }
@@ -433,24 +452,22 @@ impl TimelineCursor {
         }
     }
 
-    /// Zooms around vertical screen coordinate `anchor_y`, changing `log10_span` by `d_span`.
-    fn zoom_at(&mut self, log10_span: &mut f64, d_span: f64, anchor_y: f64, vh: f64) {
-        if !d_span.is_finite() || vh <= 1.0 {
-            return;
-        }
-        let clamped_d = d_span.clamp(-12.0, 12.0);
-        let old_span = *log10_span;
-        let new_span = (old_span + clamped_d).clamp(-900_000.0, 900_000.0);
+    /// Zooms around axis coordinate `anchor_px` relative to `center_px` with scale reference `scale_ref_px`.
+    fn zoom_at_axis(
+        &mut self,
+        old_span: f64,
+        new_span: f64,
+        anchor_px: f64,
+        center_px: f64,
+        scale_ref_px: f64,
+    ) {
         let actual_d = new_span - old_span;
-        if actual_d == 0.0 {
+        if actual_d == 0.0 || scale_ref_px <= 1.0 {
+            self.sync_for_span(new_span);
             return;
         }
-        // Keep time under `anchor_y` stationary:
-        // t_anchor = center + ((anchor_y - vh/2) / vh) * span_old
-        // center_new = t_anchor - ((anchor_y - vh/2) / vh) * span_new
-        //            = center + ((anchor_y - vh/2) / vh) * (span_old - span_new)
-        let frac_y = (anchor_y - vh * 0.5) / vh;
-        let shift_factor = frac_y * (1.0 - 10.0_f64.powf(actual_d));
+        let frac = (anchor_px - center_px) / scale_ref_px;
+        let shift_factor = frac * (1.0 - 10.0_f64.powf(actual_d));
         self.sync_for_span(old_span);
         match self.mode {
             CursorMode::BigTime => {
@@ -466,7 +483,6 @@ impl TimelineCursor {
                 self.macro_val += shift_factor * 10.0_f64.powf(exp_diff);
             }
         }
-        *log10_span = new_span;
         self.sync_for_span(new_span);
     }
 }
@@ -525,9 +541,12 @@ impl<'a> Write for ArenaWriter<'a> {
 
 pub struct Engine {
     cursor: TimelineCursor,
+    cursor_x: TimelineCursor,
     log10_span: f64,
+    vel_x_px: f64,
     vel_y_px: f64,
     zoom_vel: f64,
+    zoom_anchor_x: f64,
     zoom_anchor_y: f64,
     autopilot_mode: i32,
     vw: f64,
@@ -543,7 +562,10 @@ pub struct Engine {
     fly_target_span: f64,
     fly_start_big: BigTime,
     fly_target_big: BigTime,
+    fly_start_x: BigTime,
+    fly_target_x: BigTime,
     fly_has_pos: bool,
+    fly_has_x: bool,
 
     // Output arenas read directly by JS
     pub tiles: [TileRecord; MAX_TILES],
@@ -559,9 +581,12 @@ impl Engine {
     pub const fn new() -> Self {
         Self {
             cursor: TimelineCursor::new(),
+            cursor_x: TimelineCursor::new(),
             log10_span: 0.0,
+            vel_x_px: 0.0,
             vel_y_px: 0.0,
             zoom_vel: 0.0,
+            zoom_anchor_x: 0.0,
             zoom_anchor_y: 0.0,
             autopilot_mode: 0,
             vw: 0.0,
@@ -575,7 +600,10 @@ impl Engine {
             fly_target_span: 0.0,
             fly_start_big: BigTime::zero(),
             fly_target_big: BigTime::zero(),
+            fly_start_x: BigTime::zero(),
+            fly_target_x: BigTime::zero(),
             fly_has_pos: false,
+            fly_has_x: false,
             tiles: [TileRecord::zeroed(); MAX_TILES],
             tile_anchors: [TargetAnchor::empty(); MAX_TILES],
             strings: StrArena::new(),
@@ -591,8 +619,12 @@ impl Engine {
         self.now_big = BigTime::from_unix_ms(now_ms);
         self.cursor = TimelineCursor::new();
         self.cursor.big = self.now_big;
+        self.cursor_x = TimelineCursor::new();
+        self.cursor_x.big = BigTime::zero();
         self.log10_span = initial_log10_span.clamp(-900_000.0, 900_000.0);
         self.cursor.sync_for_span(self.log10_span);
+        self.cursor_x.sync_for_span(self.log10_span);
+        self.vel_x_px = 0.0;
         self.vel_y_px = 0.0;
         self.zoom_vel = 0.0;
         self.autopilot_mode = 0;
@@ -600,27 +632,53 @@ impl Engine {
     }
 
     pub fn pan_pixels(&mut self, dy_pixels: f64) {
+        self.pan_pixels_2d(0.0, dy_pixels);
+    }
+
+    pub fn pan_pixels_2d(&mut self, dx_pixels: f64, dy_pixels: f64) {
         self.fly_active = false;
         self.cursor.pan_pixels(dy_pixels, self.vh, self.log10_span);
+        self.cursor_x.pan_pixels(dx_pixels, self.vh, self.log10_span);
     }
 
     pub fn set_fling(&mut self, vy_px_per_sec: f64) {
+        self.set_fling_2d(0.0, vy_px_per_sec);
+    }
+
+    pub fn set_fling_2d(&mut self, vx_px_per_sec: f64, vy_px_per_sec: f64) {
         self.fly_active = false;
+        self.vel_x_px = vx_px_per_sec.clamp(-12_000.0, 12_000.0);
         self.vel_y_px = vy_px_per_sec.clamp(-12_000.0, 12_000.0);
     }
 
     pub fn zoom_at(&mut self, delta_log10: f64, anchor_y: f64) {
+        self.zoom_at_2d(delta_log10, self.vw * 0.5, anchor_y);
+    }
+
+    pub fn zoom_at_2d(&mut self, delta_log10: f64, anchor_x: f64, anchor_y: f64) {
         self.fly_active = false;
+        if !delta_log10.is_finite() || self.vh <= 1.0 {
+            return;
+        }
+        let x = anchor_x.clamp(0.0, self.vw.max(1.0));
         let y = anchor_y.clamp(0.0, self.vh.max(1.0));
+        self.zoom_anchor_x = x;
         self.zoom_anchor_y = y;
-        self.cursor.zoom_at(&mut self.log10_span, delta_log10, y, self.vh);
+        let clamped_d = delta_log10.clamp(-12.0, 12.0);
+        let old_span = self.log10_span;
+        let new_span = (old_span + clamped_d).clamp(-900_000.0, 900_000.0);
+        self.cursor
+            .zoom_at_axis(old_span, new_span, y, self.vh * 0.5, self.vh);
+        self.cursor_x
+            .zoom_at_axis(old_span, new_span, x, self.vw * 0.5, self.vh);
+        self.log10_span = new_span;
     }
 
     pub fn set_log10_span(&mut self, new_log10_span: f64) {
         self.fly_active = false;
         let target = new_log10_span.clamp(-900_000.0, 900_000.0);
         let d = target - self.log10_span;
-        self.cursor.zoom_at(&mut self.log10_span, d, self.vh * 0.5, self.vh);
+        self.zoom_at_2d(d, self.vw * 0.5, self.vh * 0.5);
     }
 
     pub fn set_autopilot(&mut self, mode: i32) {
@@ -628,15 +686,20 @@ impl Engine {
         if self.autopilot_mode != 0 {
             self.fly_active = false;
             self.zoom_vel = 0.0;
+            self.vel_x_px = 0.0;
             self.vel_y_px = 0.0;
         }
     }
 
     pub fn jump_to_now(&mut self) {
         self.autopilot_mode = 0;
+        self.vel_x_px = 0.0;
         self.vel_y_px = 0.0;
         self.zoom_vel = 0.0;
-        if self.cursor.mode == CursorMode::BigTime && (self.log10_span - 5.4).abs() < 35.0 {
+        if self.cursor.mode == CursorMode::BigTime
+            && self.cursor_x.mode == CursorMode::BigTime
+            && (self.log10_span - 5.4).abs() < 35.0
+        {
             self.fly_active = true;
             self.fly_progress = 0.0;
             self.fly_duration = 0.55;
@@ -644,13 +707,19 @@ impl Engine {
             self.fly_target_span = 5.4;
             self.fly_start_big = self.cursor.big;
             self.fly_target_big = self.now_big;
+            self.fly_start_x = self.cursor_x.big;
+            self.fly_target_x = BigTime::zero();
             self.fly_has_pos = true;
+            self.fly_has_x = true;
         } else {
             self.fly_active = false;
             self.cursor.mode = CursorMode::BigTime;
             self.cursor.big = self.now_big;
+            self.cursor_x.mode = CursorMode::BigTime;
+            self.cursor_x.big = BigTime::zero();
             self.log10_span = 5.4;
             self.cursor.sync_for_span(self.log10_span);
+            self.cursor_x.sync_for_span(self.log10_span);
         }
     }
 
@@ -666,10 +735,12 @@ impl Engine {
         }
         let target_big = BigTime::zero().add_f64(spec.secs);
         self.autopilot_mode = 0;
+        self.vel_x_px = 0.0;
         self.vel_y_px = 0.0;
         self.zoom_vel = 0.0;
 
         if self.cursor.mode == CursorMode::BigTime
+            && self.cursor_x.mode == CursorMode::BigTime
             && (self.log10_span - spec.default_log10_span).abs() < 30.0
         {
             self.fly_active = true;
@@ -679,18 +750,25 @@ impl Engine {
             self.fly_target_span = spec.default_log10_span;
             self.fly_start_big = self.cursor.big;
             self.fly_target_big = target_big;
+            self.fly_start_x = self.cursor_x.big;
+            self.fly_target_x = BigTime::zero();
             self.fly_has_pos = true;
+            self.fly_has_x = true;
         } else {
             self.fly_active = false;
             self.cursor.mode = CursorMode::BigTime;
             self.cursor.big = target_big;
+            self.cursor_x.mode = CursorMode::BigTime;
+            self.cursor_x.big = BigTime::zero();
             self.log10_span = spec.default_log10_span;
             self.cursor.sync_for_span(self.log10_span);
+            self.cursor_x.sync_for_span(self.log10_span);
         }
     }
 
     pub fn zoom_to_level(&mut self, level_id: i32) {
         self.autopilot_mode = 0;
+        self.vel_x_px = 0.0;
         self.vel_y_px = 0.0;
         self.zoom_vel = 0.0;
         let target_span = level_nominal_log10(level_id) + 0.08;
@@ -701,6 +779,7 @@ impl Engine {
             self.fly_start_span = self.log10_span;
             self.fly_target_span = target_span;
             self.fly_has_pos = false;
+            self.fly_has_x = false;
         } else {
             self.set_log10_span(target_span);
         }
@@ -712,15 +791,18 @@ impl Engine {
             return;
         }
         self.autopilot_mode = 0;
+        self.vel_x_px = 0.0;
         self.vel_y_px = 0.0;
         self.zoom_vel = 0.0;
 
         match self.tile_anchors[idx] {
             TargetAnchor::Big {
                 start,
+                x_big,
                 target_log10,
             } => {
                 if self.cursor.mode == CursorMode::BigTime
+                    && self.cursor_x.mode == CursorMode::BigTime
                     && (self.log10_span - target_log10).abs() < 25.0
                 {
                     self.fly_active = true;
@@ -730,44 +812,59 @@ impl Engine {
                     self.fly_target_span = target_log10;
                     self.fly_start_big = self.cursor.big;
                     self.fly_target_big = start;
+                    self.fly_start_x = self.cursor_x.big;
+                    self.fly_target_x = x_big;
                     self.fly_has_pos = true;
+                    self.fly_has_x = true;
                 } else {
                     self.fly_active = false;
                     self.cursor.mode = CursorMode::BigTime;
                     self.cursor.big = start;
+                    self.cursor_x.mode = CursorMode::BigTime;
+                    self.cursor_x.big = x_big;
                     self.log10_span = target_log10;
                     self.cursor.sync_for_span(self.log10_span);
+                    self.cursor_x.sync_for_span(self.log10_span);
                 }
             }
             TargetAnchor::UltraMicro {
                 exp10,
                 index,
+                col_index,
                 target_log10,
             } => {
                 self.fly_active = false;
                 self.cursor.mode = CursorMode::UltraMicro;
+                self.cursor_x.mode = CursorMode::UltraMicro;
                 let diff = exp10 - self.cursor.micro_exp;
                 if diff.abs() <= 14 {
                     self.cursor.micro_val = (index as f64 + 0.5) * pow10_f64(diff);
+                    self.cursor_x.micro_val = (col_index as f64) * pow10_f64(diff);
                 }
                 self.log10_span = target_log10;
                 self.cursor.sync_for_span(self.log10_span);
+                self.cursor_x.sync_for_span(self.log10_span);
             }
             TargetAnchor::UltraMacro {
                 y_exp,
                 index,
+                col_index,
                 target_log10,
             } => {
                 self.fly_active = false;
                 self.cursor.mode = CursorMode::UltraMacro;
+                self.cursor_x.mode = CursorMode::UltraMacro;
                 let years_as_secs_exp = y_exp + 7;
                 let diff = years_as_secs_exp - self.cursor.macro_exp;
                 if diff.abs() <= 14 {
                     self.cursor.macro_val =
                         (index as f64 + 0.5) * 3.155_695_2 * pow10_f64(diff);
+                    self.cursor_x.macro_val =
+                        (col_index as f64) * 3.155_695_2 * pow10_f64(diff);
                 }
                 self.log10_span = target_log10;
                 self.cursor.sync_for_span(self.log10_span);
+                self.cursor_x.sync_for_span(self.log10_span);
             }
         }
     }
@@ -794,37 +891,45 @@ impl Engine {
                 self.cursor.mode = CursorMode::BigTime;
                 self.cursor.big = self.fly_start_big.add_f64(diff * ease);
             }
+            if self.fly_has_x {
+                let diff_x = self.fly_target_x.sub_to_f64(&self.fly_start_x);
+                self.cursor_x.mode = CursorMode::BigTime;
+                self.cursor_x.big = self.fly_start_x.add_f64(diff_x * ease);
+            }
             self.cursor.sync_for_span(self.log10_span);
+            self.cursor_x.sync_for_span(self.log10_span);
             if t >= 1.0 {
                 self.fly_active = false;
             }
         } else {
             if self.autopilot_mode != 0 && dt > 0.0 {
                 let rate = if self.autopilot_mode < 0 { -0.72 } else { 0.72 };
-                self.cursor
-                    .zoom_at(&mut self.log10_span, rate * dt, self.vh * 0.5, self.vh);
+                self.zoom_at_2d(rate * dt, self.vw * 0.5, self.vh * 0.5);
             }
-            if self.vel_y_px.abs() > 1.5 && dt > 0.0 {
+            if (self.vel_y_px.abs() > 1.5 || self.vel_x_px.abs() > 1.5) && dt > 0.0 {
                 self.cursor
                     .pan_pixels(self.vel_y_px * dt, self.vh, self.log10_span);
+                self.cursor_x
+                    .pan_pixels(self.vel_x_px * dt, self.vh, self.log10_span);
                 let decay = (-6.2 * dt).exp();
+                self.vel_x_px *= decay;
                 self.vel_y_px *= decay;
             } else if dt > 0.0 {
+                self.vel_x_px = 0.0;
                 self.vel_y_px = 0.0;
             }
             if self.zoom_vel.abs() > 0.002 && dt > 0.0 {
-                self.cursor.zoom_at(
-                    &mut self.log10_span,
-                    self.zoom_vel * dt,
-                    self.zoom_anchor_y,
-                    self.vh,
-                );
+                let z = self.zoom_vel * dt;
+                self.zoom_at_2d(z, self.zoom_anchor_x, self.zoom_anchor_y);
                 let decay = (-8.0 * dt).exp();
                 self.zoom_vel *= decay;
             } else if dt > 0.0 {
                 self.zoom_vel = 0.0;
             }
         }
+
+        self.cursor.sync_for_span(self.log10_span);
+        self.cursor_x.sync_for_span(self.log10_span);
 
         // 2. Reset per-frame arenas
         self.strings.reset();
@@ -834,18 +939,11 @@ impl Engine {
         self.hud.span_exp_i32 = self.log10_span.floor() as i32;
         self.breadcrumb_count = 0;
 
-        // 3. Emit visible tiles across active temporal hierarchy
+        // 3. Emit visible 2D square tiles across active temporal hierarchy
         let mut tile_count: usize = 0;
         let mut dot_count: u32 = 0;
         let mut solo_active = false;
         let mut solo_label = (0u32, 0u32);
-
-        let stage_w = if self.vw >= 640.0 {
-            (self.vw * 0.72).clamp(280.0, 760.0)
-        } else {
-            (self.vw - 24.0).max(160.0)
-        };
-        let stage_cx = self.vw * 0.5;
 
         // Find primary level (the level whose typical screen height is closest to ~0.35 * vh, i.e., ~3 tiles per screen)
         let target_h_log10 = self.log10_span - 0.55;
@@ -853,19 +951,16 @@ impl Engine {
         self.hud.primary_level = primary_level;
 
         // Emit levels from largest (macro) to smallest (micro) so outer frames render behind child tiles/dots
-        // Range: roughly [primary_level - 4 .. primary_level + 4], filtered dynamically by pixel height!
-        let mut lvl = primary_level + 6;
-        let min_lvl = primary_level - 6;
+        let mut lvl = primary_level + 2;
+        let min_lvl = primary_level - 2;
 
         while lvl >= min_lvl {
             let nom_log10 = level_nominal_log10(lvl);
             let typical_h = 10.0_f64.powf(nom_log10 - self.log10_span) * self.vh;
-            if typical_h >= 2.2 && typical_h <= self.vh * 14.0 {
+            if typical_h >= 2.2 && typical_h <= self.vw.max(self.vh) * 14.0 {
                 self.emit_level_tiles(
                     lvl,
                     lvl == primary_level,
-                    stage_w,
-                    stage_cx,
                     &mut tile_count,
                     &mut dot_count,
                     &mut solo_active,
@@ -921,14 +1016,16 @@ impl Engine {
     fn update_now_and_landmarks(&mut self) {
         if self.cursor.mode == CursorMode::BigTime {
             let now_y = self.project_big_to_y(&self.now_big);
-            self.hud.now_screen_y = now_y as f32;
+            let px_per_sec = self.vh * 10.0_f64.powf(-self.log10_span);
+            let now_x = self.vw * 0.5 - self.cursor_x.big.to_f64() * px_per_sec;
+            self.hud.now_screen_y = if now_y.is_finite() { now_y as f32 } else { -9999.0 };
+            self.hud.now_screen_x = if now_x.is_finite() { now_x as f32 } else { -9999.0 };
             self.hud.now_visible = if now_y.is_finite() && now_y >= -40.0 && now_y <= self.vh + 40.0 {
                 1
             } else {
                 0
             };
 
-            let px_per_sec = self.vh * 10.0_f64.powf(-self.log10_span);
             let big_f = self.cursor.big.to_f64();
             for (i, spec) in LANDMARKS.iter().enumerate() {
                 let y = if spec.is_now {
@@ -961,6 +1058,7 @@ impl Engine {
         } else {
             self.hud.now_visible = 0;
             self.hud.now_screen_y = -9999.0;
+            self.hud.now_screen_x = -9999.0;
             for (i, spec) in LANDMARKS.iter().enumerate() {
                 let (n_off, n_len) = self.strings.push_str(spec.name);
                 let (e_off, e_len) = self.strings.push_str(spec.era);
@@ -983,8 +1081,6 @@ impl Engine {
         &mut self,
         level_id: i32,
         is_primary: bool,
-        stage_w: f64,
-        stage_cx: f64,
         tile_count: &mut usize,
         dot_count: &mut u32,
         solo_active: &mut bool,
@@ -998,8 +1094,6 @@ impl Engine {
                 self.emit_ultra_micro_level(
                     level_id,
                     is_primary,
-                    stage_w,
-                    stage_cx,
                     tile_count,
                     dot_count,
                     solo_active,
@@ -1010,8 +1104,6 @@ impl Engine {
                 self.emit_ultra_macro_level(
                     level_id,
                     is_primary,
-                    stage_w,
-                    stage_cx,
                     tile_count,
                     dot_count,
                     solo_active,
@@ -1022,8 +1114,6 @@ impl Engine {
                 self.emit_bigtime_level(
                     level_id,
                     is_primary,
-                    stage_w,
-                    stage_cx,
                     tile_count,
                     dot_count,
                     solo_active,
@@ -1033,13 +1123,17 @@ impl Engine {
         }
     }
 
+    #[inline]
+    fn solo_target_log10(&self, level_id: i32) -> f64 {
+        let aspect_pad = (self.vw.max(self.vh) / self.vh).max(1.0).log10() + 0.06;
+        level_nominal_log10(level_id) - aspect_pad
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_ultra_micro_level(
         &mut self,
         level_id: i32,
         is_primary: bool,
-        stage_w: f64,
-        stage_cx: f64,
         tile_count: &mut usize,
         dot_count: &mut u32,
         solo_active: &mut bool,
@@ -1055,8 +1149,8 @@ impl Engine {
         let half_units = (self.vh * 0.6) / px_per_unit.max(1e-30);
         let k_start = ((self.cursor.micro_val - half_units) / step_units).floor() as i64;
         let k_end = ((self.cursor.micro_val + half_units) / step_units).ceil() as i64;
-        let max_iter = 450i64;
-        let clamped_end = k_end.min(k_start + max_iter);
+        let clamped_end = k_end.min(k_start + 450);
+        let target_log10 = self.solo_target_log10(level_id);
 
         let sub_str = self.format_pow10_duration(step_exp);
         let mut k = k_start;
@@ -1069,30 +1163,27 @@ impl Engine {
             let mut lbl_buf = [0u8; 40];
             let lbl_str = fmt_micro_index(k, step_exp, &mut lbl_buf);
             let lbl = self.strings.push_str(lbl_str);
-            let sub = sub_str;
 
-            self.push_rendered_tile(
-                *tile_count,
+            self.emit_square_row(
                 y_top,
                 y_bottom,
-                stage_w,
-                stage_cx,
                 level_id,
                 is_primary,
                 false,
-                lbl,
-                sub,
+                k,
                 k as u64,
-                TargetAnchor::UltraMicro {
+                lbl,
+                sub_str,
+                RowAnchorKind::UltraMicro {
                     exp10: step_exp,
-                    index: k,
-                    target_log10: (step_exp as f64) - 0.06,
+                    row_index: k,
+                    target_log10,
                 },
+                tile_count,
                 dot_count,
                 solo_active,
                 solo_label,
             );
-            *tile_count += 1;
             k += 1;
         }
     }
@@ -1102,8 +1193,6 @@ impl Engine {
         &mut self,
         level_id: i32,
         is_primary: bool,
-        stage_w: f64,
-        stage_cx: f64,
         tile_count: &mut usize,
         dot_count: &mut u32,
         solo_active: &mut bool,
@@ -1125,6 +1214,7 @@ impl Engine {
         let k_start = ((self.cursor.macro_val - half_units) / step_units).floor() as i64;
         let k_end = ((self.cursor.macro_val + half_units) / step_units).ceil() as i64;
         let clamped_end = k_end.min(k_start + 450);
+        let target_log10 = self.solo_target_log10(level_id);
 
         let sub = self.format_year_power_duration(y_exp);
         let mut k = k_start;
@@ -1144,28 +1234,26 @@ impl Engine {
                 }
             });
 
-            self.push_rendered_tile(
-                *tile_count,
+            self.emit_square_row(
                 y_top,
                 y_bottom,
-                stage_w,
-                stage_cx,
                 level_id,
                 is_primary,
                 false,
+                k,
+                k as u64,
                 lbl,
                 sub,
-                k as u64,
-                TargetAnchor::UltraMacro {
+                RowAnchorKind::UltraMacro {
                     y_exp,
-                    index: k,
-                    target_log10: (y_exp as f64) + LOG10_GREGORIAN_YEAR - 0.06,
+                    row_index: k,
+                    target_log10,
                 },
+                tile_count,
                 dot_count,
                 solo_active,
                 solo_label,
             );
-            *tile_count += 1;
             k += 1;
         }
     }
@@ -1175,8 +1263,6 @@ impl Engine {
         &mut self,
         level_id: i32,
         is_primary: bool,
-        stage_w: f64,
-        stage_cx: f64,
         tile_count: &mut usize,
         dot_count: &mut u32,
         solo_active: &mut bool,
@@ -1184,6 +1270,7 @@ impl Engine {
     ) {
         let px_per_sec = self.vh * 10.0_f64.powf(-self.log10_span);
         let half_span_secs = 0.65 * 10.0_f64.powf(self.log10_span);
+        let target_log10 = self.solo_target_log10(level_id);
 
         // 1) Pure decimal power-of-10 sub-second levels (< 0)
         if level_id < 0 {
@@ -1194,7 +1281,7 @@ impl Engine {
             let step_s = pow10_f64(exp10);
             let t_min = self.cursor.big.add_f64(-half_span_secs);
             let mut cur = t_min.floor_pow10(exp10);
-            let mut iter = 0;
+            let mut iter = 0i64;
             let sub = self.format_pow10_duration(exp10);
 
             while iter < 450 && *tile_count < MAX_TILES {
@@ -1209,31 +1296,29 @@ impl Engine {
                     let contains_now =
                         self.now_big.cmp(&cur) != core::cmp::Ordering::Less
                             && self.now_big.cmp(&next) == core::cmp::Ordering::Less;
-                    let target_span = (exp10 as f64) - 0.06;
                     let mid = cur.add_f64(step_s * 0.5);
-                    let tid = hash_tile_id(level_id, cur.digits[15] as u64 ^ (cur.digits[16] as u64) << 32);
+                    let row_hash = cur.digits[15] as u64 ^ ((cur.digits[16] as u64) << 32);
 
-                    self.push_rendered_tile(
-                        *tile_count,
+                    self.emit_square_row(
                         y_top,
                         y_bottom,
-                        stage_w,
-                        stage_cx,
                         level_id,
                         is_primary,
                         contains_now,
+                        iter,
+                        row_hash,
                         lbl,
                         sub,
-                        tid,
-                        TargetAnchor::Big {
+                        RowAnchorKind::Big {
                             start: mid,
-                            target_log10: target_span,
+                            row_secs: step_s,
+                            target_log10,
                         },
+                        tile_count,
                         dot_count,
                         solo_active,
                         solo_label,
                     );
-                    *tile_count += 1;
                 }
                 cur = next;
                 iter += 1;
@@ -1281,27 +1366,26 @@ impl Engine {
                         self.now_big.cmp(&cur) != core::cmp::Ordering::Less
                             && self.now_big.cmp(&next) == core::cmp::Ordering::Less;
                     let mid = BigTime::from_i128_secs(s0).add_f64((step_secs as f64) * 0.5);
-                    self.push_rendered_tile(
-                        *tile_count,
+                    self.emit_square_row(
                         y_top,
                         y_bottom,
-                        stage_w,
-                        stage_cx,
                         level_id,
                         is_primary,
                         contains_now,
+                        k as i64,
+                        k as u64,
                         lbl,
                         sub,
-                        hash_tile_id(level_id, k as u64),
-                        TargetAnchor::Big {
+                        RowAnchorKind::Big {
                             start: mid,
-                            target_log10: level_nominal_log10(level_id) - 0.06,
+                            row_secs: step_secs as f64,
+                            target_log10,
                         },
+                        tile_count,
                         dot_count,
                         solo_active,
                         solo_label,
                     );
-                    *tile_count += 1;
                 }
                 k += 1;
             }
@@ -1342,27 +1426,26 @@ impl Engine {
                         self.now_big.cmp(&cur) != core::cmp::Ordering::Less
                             && self.now_big.cmp(&next) == core::cmp::Ordering::Less;
                     let mid = BigTime::from_i128_secs(s0 + 43_200);
-                    self.push_rendered_tile(
-                        *tile_count,
+                    self.emit_square_row(
                         y_top,
                         y_bottom,
-                        stage_w,
-                        stage_cx,
                         level_id,
                         is_primary,
                         contains_now,
+                        d as i64,
+                        d as u64,
                         lbl,
                         sub,
-                        hash_tile_id(level_id, d as u64),
-                        TargetAnchor::Big {
+                        RowAnchorKind::Big {
                             start: mid,
-                            target_log10: level_nominal_log10(level_id) - 0.06,
+                            row_secs: 86_400.0,
+                            target_log10,
                         },
+                        tile_count,
                         dot_count,
                         solo_active,
                         solo_label,
                     );
-                    *tile_count += 1;
                 }
                 d += 1;
             }
@@ -1404,27 +1487,27 @@ impl Engine {
                         self.now_big.cmp(&cur) != core::cmp::Ordering::Less
                             && self.now_big.cmp(&next) == core::cmp::Ordering::Less;
                     let mid_s = ((d0 + d1) as i128) * 43_200;
-                    self.push_rendered_tile(
-                        *tile_count,
+                    let month_idx = yr * 12 + mo as i64;
+                    self.emit_square_row(
                         y_top,
                         y_bottom,
-                        stage_w,
-                        stage_cx,
                         level_id,
                         is_primary,
                         contains_now,
+                        month_idx,
+                        month_idx as u64,
                         lbl,
                         sub,
-                        hash_tile_id(level_id, ((yr * 12) + mo as i64) as u64),
-                        TargetAnchor::Big {
+                        RowAnchorKind::Big {
                             start: BigTime::from_i128_secs(mid_s),
-                            target_log10: level_nominal_log10(level_id) + 0.08,
+                            row_secs: ((d1 - d0) as f64) * 86_400.0,
+                            target_log10,
                         },
+                        tile_count,
                         dot_count,
                         solo_active,
                         solo_label,
                     );
-                    *tile_count += 1;
                 }
                 yr = nyr;
                 mo = nmo;
@@ -1493,27 +1576,26 @@ impl Engine {
                         self.now_big.cmp(&cur) != core::cmp::Ordering::Less
                             && self.now_big.cmp(&next) == core::cmp::Ordering::Less;
                     let mid_s = ((d0 + d1) as i128) * 43_200;
-                    self.push_rendered_tile(
-                        *tile_count,
+                    self.emit_square_row(
                         y_top,
                         y_bottom,
-                        stage_w,
-                        stage_cx,
                         level_id,
                         is_primary,
                         contains_now,
+                        y.div_euclid(step_yrs),
+                        y as u64,
                         lbl,
                         tile_sub,
-                        hash_tile_id(level_id, y as u64),
-                        TargetAnchor::Big {
+                        RowAnchorKind::Big {
                             start: BigTime::from_i128_secs(mid_s),
-                            target_log10: level_nominal_log10(level_id) + 0.08,
+                            row_secs: ((d1 - d0) as f64) * 86_400.0,
+                            target_log10,
                         },
+                        tile_count,
                         dot_count,
                         solo_active,
                         solo_label,
                     );
-                    *tile_count += 1;
                 }
                 y = y_next;
                 iter += 1;
@@ -1556,27 +1638,26 @@ impl Engine {
                             self.now_big.cmp(&cur) != core::cmp::Ordering::Less
                                 && self.now_big.cmp(&next) == core::cmp::Ordering::Less;
                         let mid_s = s0.saturating_add(step_secs_i / 2);
-                        self.push_rendered_tile(
-                            *tile_count,
+                        self.emit_square_row(
                             y_top,
                             y_bottom,
-                            stage_w,
-                            stage_cx,
                             level_id,
                             is_primary,
                             contains_now,
+                            k as i64,
+                            k as u64,
                             lbl,
                             sub,
-                            hash_tile_id(level_id, k as u64),
-                            TargetAnchor::Big {
+                            RowAnchorKind::Big {
                                 start: BigTime::from_i128_secs(mid_s),
-                                target_log10: level_nominal_log10(level_id) + 0.08,
+                                row_secs: step_secs_i as f64,
+                                target_log10,
                             },
+                            tile_count,
                             dot_count,
                             solo_active,
                             solo_label,
                         );
-                        *tile_count += 1;
                     }
                     k += 1;
                 }
@@ -1585,7 +1666,6 @@ impl Engine {
         }
         // Very large BigTime cosmic scales (10^27 .. 10^130 yr)
         {
-            // Very large BigTime cosmic scales (10^27 .. 10^130 yr)
             let step_s = GREGORIAN_YEAR_SECS * pow10_f64(y_exp);
             let center_f = self.cursor.big.to_f64() - (YEAR_ZERO_EPOCH_SECS as f64);
             let k_start = ((center_f - half_span_secs) / step_s).floor() as i64;
@@ -1607,30 +1687,179 @@ impl Engine {
                         self.now_big.cmp(&cur) != core::cmp::Ordering::Less
                             && self.now_big.cmp(&next) == core::cmp::Ordering::Less;
                     let mid = BigTime::zero().add_f64((s0 + s1) * 0.5);
-                    self.push_rendered_tile(
-                        *tile_count,
+                    self.emit_square_row(
                         y_top,
                         y_bottom,
-                        stage_w,
-                        stage_cx,
                         level_id,
                         is_primary,
                         contains_now,
+                        k,
+                        k as u64,
                         lbl,
                         sub,
-                        hash_tile_id(level_id, k as u64),
-                        TargetAnchor::Big {
+                        RowAnchorKind::Big {
                             start: mid,
-                            target_log10: level_nominal_log10(level_id) - 0.06,
+                            row_secs: step_s,
+                            target_log10,
                         },
+                        tile_count,
                         dot_count,
                         solo_active,
                         solo_label,
                     );
-                    *tile_count += 1;
                 }
                 k += 1;
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_square_row(
+        &mut self,
+        y_top: f64,
+        y_bottom: f64,
+        level_id: i32,
+        is_primary: bool,
+        row_contains_now: bool,
+        row_index: i64,
+        row_hash: u64,
+        lbl: (u32, u32),
+        base_sub: (u32, u32),
+        anchor_kind: RowAnchorKind,
+        tile_count: &mut usize,
+        dot_count: &mut u32,
+        solo_active: &mut bool,
+        solo_label: &mut (u32, u32),
+    ) {
+        let h = (y_bottom - y_top).max(0.0);
+        if h < 2.2 || y_bottom < -40.0 || y_top > self.vh + 40.0 {
+            return;
+        }
+
+        // Stride very small dot-phase grids so dots remain evenly spaced and well within MAX_TILES
+        let stride: i64 = if h < 22.0 {
+            ((36.0 / h).ceil() as i64).max(1)
+        } else {
+            1
+        };
+        if stride > 1 && row_index.rem_euclid(stride) != 0 {
+            return;
+        }
+
+        let center_col = match anchor_kind {
+            RowAnchorKind::Big { .. } => {
+                let px_per_sec = self.vh * 10.0_f64.powf(-self.log10_span);
+                let step_secs = (h / px_per_sec.max(1e-300)).max(1e-300);
+                self.cursor_x.big.to_f64() / step_secs
+            }
+            RowAnchorKind::UltraMicro { .. } => {
+                let px_per_unit =
+                    self.vh * 10.0_f64.powf((self.cursor_x.micro_exp as f64) - self.log10_span);
+                let step_units = (h / px_per_unit.max(1e-30)).max(1e-30);
+                self.cursor_x.micro_val / step_units
+            }
+            RowAnchorKind::UltraMacro { .. } => {
+                let px_per_unit =
+                    self.vh * 10.0_f64.powf((self.cursor_x.macro_exp as f64) - self.log10_span);
+                let step_units = (h / px_per_unit.max(1e-30)).max(1e-30);
+                self.cursor_x.macro_val / step_units
+            }
+        };
+
+        // Cache base_sub bytes on stack so we can format column-qualified sub-labels without aliasing
+        let mut base_buf = [0u8; 32];
+        let base_len = (base_sub.1 as usize).min(32);
+        if base_len > 0 {
+            let start = base_sub.0 as usize;
+            if start + base_len <= self.strings.buf.len() {
+                base_buf[..base_len].copy_from_slice(&self.strings.buf[start..start + base_len]);
+            }
+        }
+
+        let margin = h.min(4.0);
+        let raw_min = (center_col + 0.5 - (self.vw * 0.5 + margin) / h).floor() as i64 - stride;
+        let raw_max = (center_col + 0.5 + (self.vw * 0.5 + margin) / h).ceil() as i64 + stride;
+        let mut col_k = raw_min.div_euclid(stride) * stride;
+        let col_end = raw_max.min(col_k + 450 * stride);
+
+        while col_k <= col_end && *tile_count < MAX_TILES {
+            let cell_x_left = self.vw * 0.5 + ((col_k as f64) - 0.5 - center_col) * h;
+            if cell_x_left + h <= -4.0 || cell_x_left >= self.vw + 4.0 {
+                col_k += stride;
+                continue;
+            }
+
+            let sub = if col_k == 0 || h < 24.0 {
+                base_sub
+            } else {
+                self.strings.write_fmt(|w| {
+                    if base_len > 0 {
+                        if let Ok(s) = core::str::from_utf8(&base_buf[..base_len]) {
+                            write!(w, "{} · ", s)?;
+                        }
+                    }
+                    if col_k > 0 {
+                        write!(w, "X+{}", col_k)
+                    } else {
+                        write!(w, "X{}", col_k)
+                    }
+                })
+            };
+
+            let anchor = match anchor_kind {
+                RowAnchorKind::Big {
+                    start,
+                    row_secs,
+                    target_log10,
+                } => TargetAnchor::Big {
+                    start,
+                    x_big: BigTime::zero().add_f64((col_k as f64) * row_secs),
+                    target_log10,
+                },
+                RowAnchorKind::UltraMicro {
+                    exp10,
+                    row_index,
+                    target_log10,
+                } => TargetAnchor::UltraMicro {
+                    exp10,
+                    index: row_index,
+                    col_index: col_k,
+                    target_log10,
+                },
+                RowAnchorKind::UltraMacro {
+                    y_exp,
+                    row_index,
+                    target_log10,
+                } => TargetAnchor::UltraMacro {
+                    y_exp,
+                    index: row_index,
+                    col_index: col_k,
+                    target_log10,
+                },
+            };
+
+            let tile_id = hash_tile_id_2d(level_id, row_hash, col_k as u64);
+            let contains_now = row_contains_now && col_k == 0;
+
+            self.push_rendered_tile(
+                *tile_count,
+                y_top,
+                y_bottom,
+                cell_x_left,
+                col_k,
+                level_id,
+                is_primary,
+                contains_now,
+                lbl,
+                sub,
+                tile_id,
+                anchor,
+                dot_count,
+                solo_active,
+                solo_label,
+            );
+            *tile_count += 1;
+            col_k += stride;
         }
     }
 
@@ -1640,8 +1869,8 @@ impl Engine {
         idx: usize,
         y_top: f64,
         y_bottom: f64,
-        stage_w: f64,
-        stage_cx: f64,
+        cell_x_left: f64,
+        col_k: i64,
         level_id: i32,
         is_primary: bool,
         contains_now: bool,
@@ -1657,10 +1886,11 @@ impl Engine {
 
         // Morph curve:
         // h <= 4px -> pure circular dot (morph_t = 0.0)
-        // 4px..32px -> smoothstep dot -> rounded tile (morph_t = 0.0..1.0)
-        // 32px..0.88*vh -> crisp nested tile (morph_t = 1.0)
-        // >0.88*vh -> solo expanding container framing the entire viewport (morph_t = 1.0..2.0)
+        // 4px..32px -> smoothstep dot -> rounded square tile (morph_t = 0.0..1.0)
+        // 32px..0.88*vh -> crisp nested square tile (morph_t = 1.0)
+        // >0.88*vh -> solo expanding square framing the viewport (morph_t = 1.0..2.0)
         let vh = self.vh;
+        let vw = self.vw;
         let morph_t = if h <= 4.0 {
             0.0
         } else if h < 32.0 {
@@ -1675,29 +1905,25 @@ impl Engine {
             *dot_count += 1;
         }
 
-        // Check if this tile covers the entire screen (solo container!)
-        if y_top <= 2.0 && y_bottom >= vh - 2.0 && !*solo_active {
+        // Check if this square covers the entire viewport (solo container!)
+        let is_solo =
+            y_top <= 2.0 && y_bottom >= vh - 2.0 && cell_x_left <= 2.0 && (cell_x_left + h) >= vw - 2.0;
+        if is_solo && !*solo_active {
             *solo_active = true;
             *solo_label = lbl;
         }
 
-        // Concentric telescoping width:
-        // Full container (>= 0.55*vh) uses full stage_w; smaller tiers inset gracefully inside parent
-        let ratio = (h / vh).max(1e-4);
-        let log_r = ratio.log10(); // 0 at vh, -1 at 0.1*vh, -2 at 0.01*vh
-        let tier_inset = ((-log_r - 0.15).max(0.0) * 38.0).min(stage_w * 0.36);
-        let full_tile_w = (stage_w - tier_inset).max(120.0);
-
-        // Dot diameter scales nicely from 2.4px to 5.5px while in dot phase
+        // Dot diameter scales nicely from 2.4px to 5.6px while in dot phase;
+        // Full tile width equals height (h) -> exact square!
         let dot_size = (h * 0.55).clamp(2.4, 5.6);
         let draw_w = if morph_t < 1.0 {
-            dot_size + (full_tile_w - dot_size) * morph_t
+            dot_size + (h - dot_size) * morph_t
         } else {
-            full_tile_w
+            h
         };
-        let x_left = stage_cx - draw_w * 0.5;
+        let x_left = cell_x_left + (h - draw_w) * 0.5;
 
-        // Corner radius transitions seamlessly from perfect circle (dot_size/2) to crisp 12px tile corner
+        // Corner radius transitions seamlessly from perfect circle (dot_size/2) to crisp square corner
         let gap = if h > 16.0 { 3.0 } else { (h * 0.15).max(0.5) };
         let eff_h = if morph_t < 0.05 {
             dot_size
@@ -1709,12 +1935,13 @@ impl Engine {
         let border_radius = if morph_t < 1.0 {
             pill_r + (target_r - pill_r) * morph_t
         } else {
-            target_r
+            target_r.min(draw_w * 0.5)
         };
 
-        // Opacity: dots gleam cleanly; huge ancestors gracefully fade as they expand past 6*vh
-        let fade_out = if h > vh * 4.5 {
-            (1.0 - (h / vh - 4.5) / 9.5).clamp(0.08, 1.0)
+        // Opacity: dots gleam cleanly; huge ancestors gracefully fade as they expand past 4.5*max(vw, vh)
+        let max_dim = vw.max(vh);
+        let fade_out = if h > max_dim * 4.5 {
+            (1.0 - (h / max_dim - 4.5) / 9.5).clamp(0.08, 1.0)
         } else {
             1.0
         };
@@ -1727,7 +1954,8 @@ impl Engine {
             smoothstep((h - 18.0) / 14.0) * fade_out
         };
 
-        let (hue, sat, light) = scale_color(level_id);
+        let (base_hue, sat, light) = scale_color(level_id);
+        let hue = (base_hue + (col_k.rem_euclid(12) as f32) * 4.0) % 360.0;
         let mut flags = 0u32;
         if is_primary {
             flags |= FLAG_PRIMARY;
@@ -1735,7 +1963,7 @@ impl Engine {
         if contains_now {
             flags |= FLAG_CONTAINS_NOW;
         }
-        if y_top <= 2.0 && y_bottom >= vh - 2.0 {
+        if is_solo {
             flags |= FLAG_SOLO;
         }
 
@@ -2112,9 +2340,29 @@ fn write_year_human(w: &mut ArenaWriter<'_>, year: i64) -> fmt::Result {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RowAnchorKind {
+    Big {
+        start: BigTime,
+        row_secs: f64,
+        target_log10: f64,
+    },
+    UltraMicro {
+        exp10: i32,
+        row_index: i64,
+        target_log10: f64,
+    },
+    UltraMacro {
+        y_exp: i32,
+        row_index: i64,
+        target_log10: f64,
+    },
+}
+
 #[inline]
-fn hash_tile_id(level_id: i32, index: u64) -> u64 {
-    let mut x = index ^ ((level_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+fn hash_tile_id_2d(level_id: i32, row: u64, col: u64) -> u64 {
+    let mut x = row ^ ((level_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    x ^= col.wrapping_mul(0xD6E8_FEB8_6659_FD93);
     x ^= x >> 30;
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x ^= x >> 27;

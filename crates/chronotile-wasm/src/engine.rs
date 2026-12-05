@@ -291,9 +291,9 @@ impl TimelineCursor {
         Self {
             mode: CursorMode::BigTime,
             big: BigTime::zero(),
-            micro_exp: -140,
+            micro_exp: 0,
             micro_val: 0.0,
-            macro_exp: 130,
+            macro_exp: 0,
             macro_val: 0.0,
         }
     }
@@ -559,20 +559,20 @@ impl Engine {
     pub const fn new() -> Self {
         Self {
             cursor: TimelineCursor::new(),
-            log10_span: 5.5, // ~3.6 days visible vertically on launch
+            log10_span: 0.0,
             vel_y_px: 0.0,
             zoom_vel: 0.0,
-            zoom_anchor_y: 400.0,
+            zoom_anchor_y: 0.0,
             autopilot_mode: 0,
-            vw: 1280.0,
-            vh: 800.0,
+            vw: 0.0,
+            vh: 0.0,
             now_big: BigTime::zero(),
             now_ms: 0.0,
             fly_active: false,
             fly_progress: 0.0,
-            fly_duration: 0.55,
-            fly_start_span: 5.5,
-            fly_target_span: 5.5,
+            fly_duration: 0.0,
+            fly_start_span: 0.0,
+            fly_target_span: 0.0,
             fly_start_big: BigTime::zero(),
             fly_target_big: BigTime::zero(),
             fly_has_pos: false,
